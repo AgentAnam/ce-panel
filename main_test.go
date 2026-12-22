@@ -325,6 +325,61 @@ func TestPanelFlow(t *testing.T) {
 	wantStatus(t, code, 404, "website delete again", body)
 }
 
+// Email/DNS creation is blocked until real provisioning exists: POST
+// must return 501 with a not-live error and store nothing. Listing
+// must normalise any pre-existing "active" record to notLiveStatus,
+// and DELETE must still remove such records.
+func TestEmailDNSRecordsNeverActive(t *testing.T) {
+	t.Setenv("CE_ADMIN_PASSWORD", "")
+	app := newApp(t.TempDir())
+	// Seed pre-existing records as an older build left them: "active".
+	app.s.Data["emails"] = []Record{
+		{"id": "seed-email", "address": "old@example.com", "status": "active"},
+	}
+	app.s.Data["dns"] = []Record{
+		{"id": "seed-dns", "name": "www", "type": "A", "value": "192.0.2.1", "status": "active"},
+	}
+	srv := httptest.NewServer(app.handler())
+	defer srv.Close()
+	c := newTestClient(t, srv.URL)
+	code, body := c.do("POST", "/api/setup", map[string]any{
+		"User": "Agent", "Password": "correct-horse-battery", "Confirm": "correct-horse-battery"})
+	wantStatus(t, code, 201, "setup", body)
+
+	for _, tc := range []struct {
+		path, seedID string
+		rec          map[string]any
+	}{
+		{"/api/emails", "seed-email", map[string]any{"address": "hello@example.com", "quota_mb": "100", "status": "active"}},
+		{"/api/dns", "seed-dns", map[string]any{"name": "www", "type": "A", "value": "192.0.2.1", "ttl": "3600", "status": "active"}},
+	} {
+		code, body = c.do("POST", tc.path, tc.rec)
+		wantStatus(t, code, 501, "create blocked "+tc.path, body)
+		errMsg, _ := body["error"].(string)
+		if !strings.Contains(errMsg, "not live") ||
+			body["status"] != notLiveStatus || body["provisioned"] != false {
+			t.Fatalf("%s create error/status/provisioned = %v/%v/%v, want not-live error, %q, false",
+				tc.path, body["error"], body["status"], body["provisioned"], notLiveStatus)
+		}
+		// Only the seeded record is listed, normalised to not-live;
+		// the blocked POST stored nothing.
+		code, items := c.doList("GET", tc.path)
+		wantStatus(t, code, 200, "list "+tc.path, items)
+		if len(items) != 1 || items[0]["id"] != tc.seedID ||
+			items[0]["status"] != notLiveStatus || items[0]["provisioned"] != false {
+			t.Fatalf("%s list = %v, want only seeded %q record", tc.path, items, notLiveStatus)
+		}
+		// DELETE of the existing pending record still works.
+		code, body = c.do("DELETE", tc.path+"?id="+tc.seedID, nil)
+		wantStatus(t, code, 200, "delete seeded "+tc.path, body)
+		code, items = c.doList("GET", tc.path)
+		wantStatus(t, code, 200, "list after delete "+tc.path, items)
+		if len(items) != 0 {
+			t.Fatalf("%s list after delete = %v, want empty", tc.path, items)
+		}
+	}
+}
+
 func TestPasswordHashingPBKDF2AndLegacy(t *testing.T) {
 	salt, stored := hashPw("correct-password-1")
 	if !strings.HasPrefix(stored, "pbkdf2-sha256$600000$") {

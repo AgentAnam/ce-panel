@@ -21,8 +21,12 @@ Single Go binary, zero dependencies, built for hard limits:
 - **Services**: status and start/stop/restart of Nginx, PHP-FPM, MariaDB and
   friends, through the agent.
 - **Dashboard**: CPU / RAM / disk / load / uptime / panel RSS.
-- **Email accounts and DNS records**: records only (CRUD) in the panel
-  today. There is no mail server or authoritative DNS server yet — do not
+- **Email accounts and DNS records**: not live today; the UI shows a
+  not-live banner with Add disabled, and the API blocks creation too
+  (`POST /api/emails` and `POST /api/dns` return 501 until real
+  provisioning exists). Pre-existing records still list with status
+  `pending (not live)` and `provisioned: false`, and can be deleted.
+  There is no mail server or authoritative DNS server yet — do not
   point MX/NS records at CE Panel expecting it to answer. Planned basic
   phase: Cloudflare API DNS mode first (zero extra RAM; own authoritative
   DNS later as an option) and light mail with IMAP + POP3, webmail later,
@@ -200,8 +204,8 @@ All `/api/*` routes except setup/login require the session cookie.
 | `/api/websites/ssl` | POST | issue Let's Encrypt certificate for a site via the agent |
 | `/api/files/read`, `/api/files/write`, `/api/files/mkdir`, `/api/files/rename`, `/api/files/upload` | GET/POST | file manager edit/create/rename/upload under `CE_WWW_DIR` |
 | `/api/databases` | GET, POST, DELETE | MariaDB databases/users via the agent |
-| `/api/emails` | GET, POST, DELETE | email account records (basic phase) |
-| `/api/dns` | GET, POST, DELETE | DNS records (basic phase) |
+| `/api/emails` | GET, POST, DELETE | POST blocked 501 (not live, no mailbox created); GET/DELETE for pre-existing `pending (not live)` records |
+| `/api/dns` | GET, POST, DELETE | POST blocked 501 (not live, no record published); GET/DELETE for pre-existing `pending (not live)` records |
 | `/api/files` | GET, POST | file manager under `CE_WWW_DIR` |
 | `/api/services` | GET, POST | service status; start/stop/restart via the agent |
 | `/api/settings` | GET, POST | panel name/port |
@@ -212,7 +216,7 @@ All `/api/*` routes except setup/login require the session cookie.
 - Not yet tested end-to-end on a fresh 1GB VPS; test the stack install,
   first site, database and certificate on a throwaway server before
   trusting it with production sites.
-- Email/DNS are records only today (no mail/DNS server); Cloudflare DNS
+- Email/DNS creation is blocked today (no mail/DNS server, POST 501); Cloudflare DNS
   mode and light IMAP+POP3 relay mail are planned basic-phase work.
   Panel has no built-in
   TLS — tunnel or private bind only.

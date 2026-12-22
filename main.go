@@ -516,12 +516,32 @@ func (a *App) removeRecord(coll, id string) bool {
 	return found
 }
 
+// notLiveStatus is the only status Email/DNS records may carry until
+// real mail/DNS provisioning exists. They are panel records only: no
+// mailbox is created and no DNS record is published.
+const notLiveStatus = "pending (not live)"
+
 func (a *App) listRecords(w http.ResponseWriter, coll string) {
 	a.s.mu.Lock()
 	defer a.s.mu.Unlock()
 	items := a.s.Data[coll]
 	if items == nil {
 		items = []Record{}
+	}
+	if coll == "emails" || coll == "dns" {
+		// Normalise copies so records created before this fix (which
+		// defaulted to "active") are never reported as live.
+		normalised := make([]Record, len(items))
+		for i, item := range items {
+			cp := make(Record, len(item)+2)
+			for k, v := range item {
+				cp[k] = v
+			}
+			cp["status"] = notLiveStatus
+			cp["provisioned"] = false
+			normalised[i] = cp
+		}
+		items = normalised
 	}
 	jsonOut(w, 200, items)
 }
@@ -996,6 +1016,12 @@ func (a *App) services(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---- Generic CRUD (emails, dns) -----------------------------------------
+//
+// Creation is blocked (501) until real provisioning exists: there is
+// no mail server to create a mailbox on and no DNS service to publish
+// a record to, so accepting a record would only pretend. GET still
+// lists pre-existing records (normalised to notLiveStatus, never
+// "active") and DELETE still removes them.
 
 func (a *App) crud(coll string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -1003,30 +1029,13 @@ func (a *App) crud(coll string) http.HandlerFunc {
 		case "GET":
 			a.listRecords(w, coll)
 		case "POST":
-			var rec Record
-			if !decodeJSON(w, r, &rec) {
-				return
+			msg := "email creation is not live yet: no mail server is provisioned, so no mailbox was created"
+			if coll == "dns" {
+				msg = "DNS creation is not live yet: no DNS service is provisioned, so no record was published"
 			}
-			if err := validate(coll, rec); err != "" {
-				errOut(w, 400, err)
-				return
-			}
-			delete(rec, "password") // never store plaintext passwords
-			rec["id"] = randHex(6)
-			rec["created"] = time.Now().Format(time.RFC3339)
-			if rec["status"] == nil {
-				rec["status"] = "active"
-			}
-			a.s.mu.Lock()
-			defer a.s.mu.Unlock()
-			oldItems, oldAudit := a.snapshot(coll)
-			a.s.Data[coll] = append(a.s.Data[coll], rec)
-			a.s.audit("create_"+coll, fmt.Sprint(rec["domain"], rec["name"], rec["address"]))
-			if !a.persist(w) {
-				a.restore(coll, oldItems, oldAudit)
-				return
-			}
-			jsonOut(w, 201, rec)
+			jsonOut(w, 501, map[string]any{
+				"error": msg, "status": notLiveStatus, "provisioned": false,
+			})
 		case "DELETE":
 			id := r.URL.Query().Get("id")
 			a.s.mu.Lock()
@@ -1046,23 +1055,6 @@ func (a *App) crud(coll string) http.HandlerFunc {
 			errOut(w, 405, "method not allowed")
 		}
 	}
-}
-func validate(coll string, r Record) string {
-	get := func(k string) string { return strings.TrimSpace(recStr(r, k)) }
-	switch coll {
-	case "dns":
-		if get("name") == "" {
-			return "name required"
-		}
-		if get("type") == "" || get("value") == "" {
-			return "dns type and value required"
-		}
-	case "emails":
-		if !panelValidEmail(get("address")) {
-			return "valid email address required"
-		}
-	}
-	return ""
 }
 
 // ---- File manager --------------------------------------------------------

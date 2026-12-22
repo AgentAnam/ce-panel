@@ -1,5 +1,5 @@
 const $=s=>document.querySelector(s);
-const pages={dashboard:'Dashboard',websites:'Websites',databases:'Databases',emails:'Email Accounts',dns:'DNS Records',files:'File Manager',services:'Services',settings:'Settings',audit:'Audit Log'};
+const pages={dashboard:'Dashboard',websites:'Websites',databases:'Databases',emails:'Email (not live)',dns:'DNS (not live)',files:'File Manager',services:'Services',settings:'Settings',audit:'Audit Log'};
 const fields={emails:['address','quota_mb'],dns:['name','type','value','ttl']};
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function api(p,m='GET',b){const r=await fetch(p,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}
@@ -29,10 +29,21 @@ async function go(k){$('#title').textContent=pages[k];document.querySelectorAll(
   else if(k=='files')await viewFiles(v);
   else if(k=='services')await viewServices(v);
   else if(fields[k]){const items=await api('/api/'+k);
-   v.innerHTML=`<div class="panel"><div class="form">${fields[k].map(f=>`<input id="f_${f}" placeholder="${f}">`).join('')}
-   <button onclick="add('${k}')">Add</button></div><table><tr>${fields[k].map(f=>`<th>${f}</th>`).join('')}<th>Status</th><th></th></tr>
-   ${items.map(i=>`<tr>${fields[k].map(f=>`<td>${esc(i[f])}</td>`).join('')}<td>${esc(i.status)}</td>
-   <td><button class="small danger" data-del="${esc(i.id)}">Delete</button></td></tr>`).join('')}</table></div>`;
+   const what=k=='emails'?'Email':'DNS';
+   const detail=k=='emails'
+    ?'No mailbox is created and mail is not live yet. Existing records below are not live mailboxes.'
+    :'No DNS record is published and DNS is not live yet. Existing records below are not served to the internet.';
+   v.innerHTML=`<div class="panel">
+   <div class="notice" role="note"><b>Not live yet — records only.</b>
+   ${what} provisioning is not available in CE Panel yet, so adding is disabled.
+   ${detail}</div>
+   <div class="form">${fields[k].map(f=>`<input id="f_${f}" placeholder="${f}" disabled aria-disabled="true">`).join('')}
+   <button disabled aria-disabled="true" class="notlive" title="Disabled until ${what.toLowerCase()} provisioning is available">Add (not live yet)</button></div>
+   <table><tr>${fields[k].map(f=>`<th>${f}</th>`).join('')}<th>Status</th><th></th></tr>
+   ${items.length?items.map(i=>`<tr>${fields[k].map(f=>`<td>${esc(i[f])}</td>`).join('')}<td>Pending — not live</td>
+   <td><button class="small danger" data-del="${esc(i.id)}">Delete record</button></td></tr>`).join('')
+    :`<tr><td colspan="${fields[k].length+2}" class="muted">No records. Adding opens when ${what.toLowerCase()} provisioning is live.</td></tr>`}
+   </table></div>`;
    bind('[data-del]',el=>del(k,el.dataset.del))}
   else if(k=='settings'){const s=await api('/api/settings');
    v.innerHTML=`<div class="panel"><input id="sn" value="${esc(s.panel_name)}"><input id="sp" value="${esc(s.panel_port)}">
@@ -40,7 +51,8 @@ async function go(k){$('#title').textContent=pages[k];document.querySelectorAll(
   else if(k=='audit'){const s=await api('/api/audit');
    v.innerHTML='<div class="panel"><table>'+s.map(x=>`<tr><td>${esc(x.time)}</td><td>${esc(x.action)}</td><td>${esc(x.detail)}</td></tr>`).join('')+'</table></div>'}
  }catch(e){v.innerHTML='<p class="err">'+esc(e.message)+'</p>'}}
-async function add(k){const b={};fields[k].forEach(f=>b[f]=$('#f_'+f).value);
+async function add(k){if(fields[k]){alert('Not live yet: email and DNS are records only and adding is disabled until provisioning is available.');return}
+ const b={};fields[k].forEach(f=>b[f]=$('#f_'+f).value);
  try{await api('/api/'+k,'POST',b);go(k)}catch(e){alert(e.message)}}
 async function del(k,id){if(!confirm('Delete this item?'))return;
  try{await api('/api/'+k+'?id='+encodeURIComponent(id),'DELETE');go(k)}catch(e){alert(e.message)}}

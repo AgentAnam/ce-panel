@@ -521,6 +521,68 @@ func (a *App) removeRecord(coll, id string) bool {
 // mailbox is created and no DNS record is published.
 const notLiveStatus = "pending (not live)"
 
+// pendingDryRunStatus is the status for website/database records the
+// agent did not actually apply (dry-run: no agent socket). Such a
+// record is panel bookkeeping only — no vhost, pool or database
+// exists — so it must never be reported as "active", and a website
+// must never report ssl=true for it.
+const pendingDryRunStatus = "pending (dry-run)"
+
+// recordApplied reports whether a stored record was really applied by
+// the agent. New records carry applied/provisioned booleans; older
+// records are judged by their agent_detail, where a dry-run detail
+// means nothing was applied however the status was saved.
+func recordApplied(rec Record) bool {
+	if v, ok := rec["applied"].(bool); ok {
+		return v
+	}
+	if v, ok := rec["provisioned"].(bool); ok {
+		return v
+	}
+	detail := strings.ToLower(recStr(rec, "agent_detail"))
+	if strings.Contains(detail, "dry-run") ||
+		strings.Contains(detail, "agent socket not present") ||
+		strings.Contains(detail, "no changes applied") {
+		return false
+	}
+	// No marker and no dry-run detail: a pre-fix record created via a
+	// real agent. Keep its saved status.
+	return true
+}
+
+// normaliseProvisioned copies website/database records, forcing any
+// record the agent did not apply to pending (dry-run) with
+// provisioned=false and, for websites, ssl=false. This repairs
+// records saved by older builds that claimed active/SSL Yes for a
+// dry-run create (e.g. example.com with an SSL email but no agent).
+func normaliseProvisioned(coll string, items []Record) []Record {
+	out := make([]Record, len(items))
+	for i, item := range items {
+		cp := make(Record, len(item)+2)
+		for k, v := range item {
+			cp[k] = v
+		}
+		if !recordApplied(item) {
+			cp["status"] = pendingDryRunStatus
+			cp["applied"] = false
+			cp["provisioned"] = false
+			if coll == "websites" {
+				cp["ssl"] = false
+			}
+		} else {
+			cp["applied"] = true
+			cp["provisioned"] = true
+			if coll == "websites" {
+				if _, ok := cp["ssl"].(bool); !ok {
+					cp["ssl"] = false
+				}
+			}
+		}
+		out[i] = cp
+	}
+	return out
+}
+
 func (a *App) listRecords(w http.ResponseWriter, coll string) {
 	a.s.mu.Lock()
 	defer a.s.mu.Unlock()
@@ -542,6 +604,9 @@ func (a *App) listRecords(w http.ResponseWriter, coll string) {
 			normalised[i] = cp
 		}
 		items = normalised
+	}
+	if coll == "websites" || coll == "databases" {
+		items = normaliseProvisioned(coll, items)
 	}
 	jsonOut(w, 200, items)
 }
@@ -664,6 +729,11 @@ func (a *App) websites(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) createWebsite(w http.ResponseWriter, r *http.Request) {
+	// Note: any client-sent "ssl" or "status" fields are deliberately
+	// not decoded. SSL is true only after a real certificate issuance
+	// and status is active only when the agent applied the site;
+	// neither is ever taken from client input or from the mere
+	// presence of an SSL email.
 	var in struct {
 		Domain     string `json:"domain"`
 		Root       string `json:"root"`
@@ -710,20 +780,36 @@ func (a *App) createWebsite(w http.ResponseWriter, r *http.Request) {
 	}
 	a.s.mu.Unlock()
 
-	// Agent first: if it fails, nothing is saved (clean state, retryable).
+	// Agent first: if it fails without applying anything, nothing is
+	// saved (clean state, retryable). A dry-run reply is OK but not
+	// applied: the record is saved as pending (dry-run), ssl=false.
+	// The one partial case — site applied, SSL failed — is saved as
+	// active with ssl=false and the SSL error kept on the record.
 	resp := a.agentCall(AgentRequest{
 		Action: "website.create", Domain: domain, Root: root,
 		Email: email, SSL: email != "",
 	})
-	if !resp.OK {
+	if !resp.OK && !resp.Applied {
 		a.auditSave("create_websites_failed", domain+": "+resp.Error)
 		agentFail(w, resp)
 		return
 	}
+	status := pendingDryRunStatus
+	if resp.Applied {
+		status = "active"
+	}
 	rec := Record{
 		"id": randHex(6), "domain": domain, "root": root,
-		"email": email, "ssl": email != "", "status": "active",
+		"email": email,
+		// SSL Yes only on a real issued certificate.
+		"ssl":          resp.Applied && resp.SSLIssued,
+		"status":       status,
+		"applied":      resp.Applied,
+		"provisioned":  resp.Applied,
 		"agent_detail": resp.Detail, "created": time.Now().Format(time.RFC3339),
+	}
+	if !resp.OK {
+		rec["ssl_error"] = resp.Error
 	}
 	if v := strings.TrimSpace(in.PHPVersion); v != "" {
 		rec["php_version"] = v
@@ -761,6 +847,13 @@ func (a *App) deleteWebsite(w http.ResponseWriter, r *http.Request) {
 	if !resp.OK {
 		a.auditSave("delete_websites_failed", domain+": "+resp.Error)
 		agentFail(w, resp)
+		return
+	}
+	if !resp.Applied && recordApplied(rec) {
+		// Dry-run delete of a really-applied site would orphan its
+		// vhost/pool while the record disappears. Keep the record.
+		a.auditSave("delete_websites_failed", domain+": dry-run, agent did not apply delete")
+		errOut(w, 503, "website not deleted: "+resp.Detail)
 		return
 	}
 	a.s.mu.Lock()
@@ -815,6 +908,16 @@ func (a *App) issueSSL(w http.ResponseWriter, r *http.Request) {
 		agentFail(w, resp)
 		return
 	}
+	if !resp.Applied || !resp.SSLIssued {
+		// Dry-run: no certificate was issued. Leave the record
+		// completely unchanged (ssl stays whatever it honestly was,
+		// normally false) and say so instead of claiming SSL Yes.
+		// The dry-run detail is not written over agent_detail, which
+		// would wrongly downgrade a really-applied site on listing.
+		a.auditSave("ssl_issue_failed", domain+": dry-run, certificate not issued")
+		errOut(w, 503, "SSL not issued: "+resp.Detail)
+		return
+	}
 	a.s.mu.Lock()
 	defer a.s.mu.Unlock()
 	_, idx := a.findRecord("websites", in.ID)
@@ -828,9 +931,13 @@ func (a *App) issueSSL(w http.ResponseWriter, r *http.Request) {
 	for k, v := range a.s.Data["websites"][idx] {
 		updated[k] = v
 	}
+	// Only reached on a real issued certificate (applied+ssl_issued).
 	updated["ssl"] = true
 	updated["email"] = email
 	updated["status"] = "active"
+	updated["applied"] = true
+	updated["provisioned"] = true
+	delete(updated, "ssl_error")
 	updated["agent_detail"] = resp.Detail
 	a.s.Data["websites"][idx] = updated
 	a.s.audit("ssl_issue", domain)
@@ -889,8 +996,7 @@ func (a *App) createDatabase(w http.ResponseWriter, r *http.Request) {
 	a.s.mu.Unlock()
 
 	// Blank password: generate one here and hand it to the agent, so
-	// the database is created with a password we can show once. (In
-	// dry-run mode the agent applies nothing and returns no password.)
+	// the database is created with a password we can show once.
 	pw := in.Password
 	if pw == "" {
 		pw = generateDBPassword()
@@ -903,12 +1009,19 @@ func (a *App) createDatabase(w http.ResponseWriter, r *http.Request) {
 		agentFail(w, resp)
 		return
 	}
-	// The password is returned once (db_password) and never stored.
+	// The password is returned once (db_password) and never stored —
+	// and only when the database was really created. In dry-run no
+	// database/user exists, so showing a password would be a lie.
 	if resp.Password != "" {
 		pw = resp.Password
 	}
+	status := pendingDryRunStatus
+	if resp.Applied {
+		status = "active"
+	}
 	rec := Record{
-		"id": randHex(6), "name": name, "user": user, "status": "active",
+		"id": randHex(6), "name": name, "user": user, "status": status,
+		"applied": resp.Applied, "provisioned": resp.Applied,
 		"agent_detail": resp.Detail, "created": time.Now().Format(time.RFC3339),
 	}
 	a.s.mu.Lock()
@@ -930,7 +1043,9 @@ func (a *App) createDatabase(w http.ResponseWriter, r *http.Request) {
 	for k, v := range rec {
 		out[k] = v
 	}
-	out["db_password"] = pw
+	if resp.Applied {
+		out["db_password"] = pw
+	}
 	jsonOut(w, 201, out)
 }
 
@@ -948,6 +1063,13 @@ func (a *App) deleteDatabase(w http.ResponseWriter, r *http.Request) {
 	if !resp.OK {
 		a.auditSave("delete_databases_failed", name+": "+resp.Error)
 		agentFail(w, resp)
+		return
+	}
+	if !resp.Applied && recordApplied(rec) {
+		// Dry-run delete of a real database would leave it in MariaDB
+		// while its record disappears. Keep the record.
+		a.auditSave("delete_databases_failed", name+": dry-run, agent did not apply delete")
+		errOut(w, 503, "database not deleted: "+resp.Detail)
 		return
 	}
 	a.s.mu.Lock()

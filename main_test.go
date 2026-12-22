@@ -134,10 +134,16 @@ func TestPanelFlow(t *testing.T) {
 	// Websites: validation, create (dry-run agent), duplicate, SSL, delete.
 	code, body = c.do("POST", "/api/websites", map[string]any{"domain": "not a domain"})
 	wantStatus(t, code, 400, "website invalid domain", body)
-	code, site := c.do("POST", "/api/websites", map[string]any{"domain": "Example.COM"})
+	// Dry-run agent + SSL email + client-sent ssl/status: the record
+	// must be pending (dry-run) with ssl=false. An SSL email is not a
+	// certificate, and ssl/status are never taken from client input.
+	code, site := c.do("POST", "/api/websites", map[string]any{
+		"domain": "Example.COM", "email": "admin@example.com",
+		"ssl": true, "status": "active"})
 	wantStatus(t, code, 201, "website create", site)
-	if site["domain"] != "example.com" || site["status"] != "active" {
-		t.Fatalf("website record = %v", site)
+	if site["domain"] != "example.com" || site["status"] != pendingDryRunStatus ||
+		site["ssl"] != false || site["applied"] != false || site["provisioned"] != false {
+		t.Fatalf("dry-run website record = %v, want pending (dry-run), ssl=false, not provisioned", site)
 	}
 	wantRoot := filepath.Join(wwwDir, "example.com", "public_html")
 	if site["root"] != wantRoot {
@@ -154,18 +160,30 @@ func TestPanelFlow(t *testing.T) {
 	wantStatus(t, code, 400, "ssl invalid email", body)
 	code, body = c.do("POST", "/api/websites/ssl", map[string]any{"id": "missing", "email": "admin@example.com"})
 	wantStatus(t, code, 404, "ssl unknown website", body)
+	// Dry-run SSL: no certificate is issued, so the endpoint must say
+	// so (503) and the record must stay pending with ssl=false.
 	code, body = c.do("POST", "/api/websites/ssl", map[string]any{"id": siteID, "email": "admin@example.com"})
-	wantStatus(t, code, 200, "ssl issue", body)
-	if body["ssl"] != true {
-		t.Fatalf("ssl issue response ssl = %v, want true", body)
+	wantStatus(t, code, 503, "ssl issue dry-run", body)
+	if msg, _ := body["error"].(string); !strings.Contains(msg, "SSL not issued") {
+		t.Fatalf("ssl dry-run error = %v, want SSL not issued", body)
+	}
+	code, sites := c.doList("GET", "/api/websites")
+	wantStatus(t, code, 200, "website list after dry-run ssl", sites)
+	if len(sites) != 1 || sites[0]["status"] != pendingDryRunStatus ||
+		sites[0]["ssl"] != false || sites[0]["provisioned"] != false {
+		t.Fatalf("websites after dry-run ssl = %v, want pending (dry-run), ssl=false", sites)
 	}
 
-	// Databases: generated password returned once, never stored.
+	// Databases in dry-run: pending (dry-run), never active, and no
+	// db_password is shown for a database that was not created.
 	code, db := c.do("POST", "/api/databases", map[string]any{"name": "appdb", "user": "appuser"})
 	wantStatus(t, code, 201, "database create", db)
-	genPw, _ := db["db_password"].(string)
-	if genPw == "" {
-		t.Fatalf("database create returned no db_password: %v", db)
+	if db["status"] != pendingDryRunStatus || db["applied"] != false ||
+		db["provisioned"] != false {
+		t.Fatalf("dry-run database record = %v, want pending (dry-run), not provisioned", db)
+	}
+	if _, ok := db["db_password"]; ok {
+		t.Fatalf("dry-run database returned a db_password: %v", db)
 	}
 	if _, ok := db["password"]; ok {
 		t.Fatalf("database record leaks password field: %v", db)
@@ -173,9 +191,6 @@ func TestPanelFlow(t *testing.T) {
 	storeBytes, err := os.ReadFile(filepath.Join(dataDir, "store.json"))
 	if err != nil {
 		t.Fatal(err)
-	}
-	if strings.Contains(string(storeBytes), genPw) {
-		t.Fatal("generated database password was stored in store.json")
 	}
 	// A user-supplied password must not be stored either.
 	const suppliedPw = "Supplied-Pass-123!"
@@ -194,6 +209,9 @@ func TestPanelFlow(t *testing.T) {
 	for _, d := range dbs {
 		if _, ok := d["db_password"]; ok {
 			t.Fatalf("database list leaks db_password: %v", d)
+		}
+		if d["status"] != pendingDryRunStatus || d["provisioned"] != false {
+			t.Fatalf("dry-run database in list = %v, want pending (dry-run)", d)
 		}
 	}
 	code, body = c.do("POST", "/api/databases", map[string]any{"name": "bad-name!"})
@@ -316,7 +334,7 @@ func TestPanelFlow(t *testing.T) {
 	// Website delete goes through the agent, then the record is gone.
 	code, body = c.do("DELETE", "/api/websites?id="+url.QueryEscape(siteID), nil)
 	wantStatus(t, code, 200, "website delete", body)
-	code, sites := c.doList("GET", "/api/websites")
+	code, sites = c.doList("GET", "/api/websites")
 	wantStatus(t, code, 200, "website list after delete", sites)
 	if len(sites) != 0 {
 		t.Fatalf("websites after delete = %v, want empty", sites)
@@ -377,6 +395,53 @@ func TestEmailDNSRecordsNeverActive(t *testing.T) {
 		if len(items) != 0 {
 			t.Fatalf("%s list after delete = %v, want empty", tc.path, items)
 		}
+	}
+}
+
+// Records saved by the old build claimed active + ssl=true for a
+// dry-run create (SSL email given, agent socket not present).
+// Listing must repair them to pending (dry-run) with ssl=false,
+// while a really-applied site keeps active + ssl=true.
+func TestLegacyDryRunWebsiteAndDatabaseNormalised(t *testing.T) {
+	t.Setenv("CE_ADMIN_PASSWORD", "")
+	app := newApp(t.TempDir())
+	app.s.Data["websites"] = []Record{
+		{"id": "seed-dry", "domain": "example.com", "root": "/var/www/example.com/public_html",
+			"email": "admin@example.com", "ssl": true, "status": "active",
+			"agent_detail": "agent socket not present at /run/ce-panel/agent.sock; dry-run only, no changes applied"},
+		{"id": "seed-real", "domain": "real.example.com", "root": "/var/www/real.example.com/public_html",
+			"email": "admin@example.com", "ssl": true, "status": "active",
+			"agent_detail": "certificate issued for real.example.com and www.real.example.com"},
+	}
+	app.s.Data["databases"] = []Record{
+		{"id": "seed-db", "name": "appdb", "user": "appuser", "status": "active",
+			"agent_detail": "agent socket not present at /run/ce-panel/agent.sock; dry-run only, no changes applied"},
+	}
+	srv := httptest.NewServer(app.handler())
+	defer srv.Close()
+	c := newTestClient(t, srv.URL)
+	code, body := c.do("POST", "/api/setup", map[string]any{
+		"User": "Agent", "Password": "correct-horse-battery", "Confirm": "correct-horse-battery"})
+	wantStatus(t, code, 201, "setup", body)
+
+	code, sites := c.doList("GET", "/api/websites")
+	wantStatus(t, code, 200, "legacy website list", sites)
+	if len(sites) != 2 {
+		t.Fatalf("legacy websites = %v, want 2", sites)
+	}
+	if sites[0]["status"] != pendingDryRunStatus || sites[0]["ssl"] != false ||
+		sites[0]["provisioned"] != false {
+		t.Fatalf("legacy dry-run website = %v, want pending (dry-run), ssl=false", sites[0])
+	}
+	if sites[1]["status"] != "active" || sites[1]["ssl"] != true ||
+		sites[1]["provisioned"] != true {
+		t.Fatalf("legacy real website = %v, want active, ssl=true", sites[1])
+	}
+	code, dbs := c.doList("GET", "/api/databases")
+	wantStatus(t, code, 200, "legacy database list", dbs)
+	if len(dbs) != 1 || dbs[0]["status"] != pendingDryRunStatus ||
+		dbs[0]["provisioned"] != false {
+		t.Fatalf("legacy dry-run database = %v, want pending (dry-run)", dbs)
 	}
 }
 

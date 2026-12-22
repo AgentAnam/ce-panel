@@ -61,12 +61,21 @@ type AgentRequest struct {
 }
 
 // AgentResponse is the agent's reply to one AgentRequest.
+//
+// Applied is true only when the agent actually applied the change
+// (socket or in-process execution). A dry-run reply (no agent socket)
+// always has Applied=false, so callers must not report the record as
+// active/live. SSLIssued is true only when a certificate was really
+// issued and the vhost rewritten; requesting SSL, or supplying an SSL
+// email, never sets it.
 type AgentResponse struct {
-	OK       bool     `json:"ok"`
-	Error    string   `json:"error,omitempty"`
-	Detail   string   `json:"detail,omitempty"`
-	Password string   `json:"password,omitempty"`
-	Services []Record `json:"services,omitempty"`
+	OK        bool     `json:"ok"`
+	Applied   bool     `json:"applied"`
+	SSLIssued bool     `json:"ssl_issued"`
+	Error     string   `json:"error,omitempty"`
+	Detail    string   `json:"detail,omitempty"`
+	Password  string   `json:"password,omitempty"`
+	Services  []Record `json:"services,omitempty"`
 }
 
 type Agent struct{ dataDir string }
@@ -682,8 +691,13 @@ func (a *Agent) websiteCreate(req AgentRequest) AgentResponse {
 		} else {
 			sslResp := a.sslIssue(AgentRequest{Action: "ssl.issue", Domain: domain, Root: root, Email: req.Email})
 			if !sslResp.OK {
-				return AgentResponse{OK: false, Error: "website created but SSL failed: " + sslResp.Error, Detail: resp.Detail}
+				// The website itself was applied; only SSL failed.
+				// Say so explicitly so the panel records the site as
+				// active with ssl=false instead of losing it.
+				return AgentResponse{OK: false, Applied: true, SSLIssued: false,
+					Error: "website created but SSL failed: " + sslResp.Error, Detail: resp.Detail}
 			}
+			resp.SSLIssued = true
 			resp.Detail += "; " + sslResp.Detail
 		}
 	}
@@ -923,24 +937,38 @@ func (a *Agent) execute(req AgentRequest) AgentResponse {
 		agentMu.Lock()
 		defer agentMu.Unlock()
 	}
+	var resp AgentResponse
 	switch req.Action {
 	case "website.create":
-		return a.websiteCreate(req)
+		resp = a.websiteCreate(req)
 	case "website.delete":
-		return a.websiteDelete(req)
+		resp = a.websiteDelete(req)
 	case "database.create":
-		return a.databaseCreate(req)
+		resp = a.databaseCreate(req)
 	case "database.delete":
-		return a.databaseDelete(req)
+		resp = a.databaseDelete(req)
 	case "ssl.issue":
-		return a.sslIssue(req)
+		resp = a.sslIssue(req)
 	case "service.action":
-		return a.serviceAction(req)
+		resp = a.serviceAction(req)
 	case "service.status":
-		return a.serviceStatusAction(req)
+		resp = a.serviceStatusAction(req)
 	default:
 		return errResponse("action %q is not allowlisted", req.Action)
 	}
+	if resp.OK && req.Action != "service.status" {
+		// Real execution path (socket or CE_AGENT_LOCAL): a successful
+		// mutating action was actually applied. Dry-run replies never
+		// pass through here, so they keep Applied=false.
+		resp.Applied = true
+		if req.Action == "ssl.issue" {
+			resp.SSLIssued = true
+		}
+	}
+	if !resp.OK && req.Action != "website.create" {
+		resp.SSLIssued = false
+	}
+	return resp
 }
 
 // ---------------------------------------------------------------------------
@@ -961,7 +989,9 @@ func (a *Agent) Call(req AgentRequest) AgentResponse {
 	if err := validateRequest(req); err != nil {
 		return errResponse("%v", err)
 	}
-	resp := AgentResponse{OK: true, Detail: fmt.Sprintf(
+	// Applied/SSLIssued stay false: nothing was applied and no
+	// certificate was issued, whatever the request asked for.
+	resp := AgentResponse{OK: true, Applied: false, SSLIssued: false, Detail: fmt.Sprintf(
 		"agent socket not present at %s; dry-run only, no changes applied", socket)}
 	if req.Action == "service.status" {
 		// Read-only: safe to answer locally even without the agent.

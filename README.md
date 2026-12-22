@@ -188,7 +188,11 @@ go build -o ce-panel .
 
 Without the agent/stack, the dashboard, records and settings still work;
 website/database/SSL/service actions need the agent running against a real
-Nginx/PHP-FPM/MariaDB/certbot install.
+Nginx/PHP-FPM/MariaDB/certbot install. With no agent socket those actions
+are dry-run only: website/database records are saved as
+`pending (dry-run)` (never `active`), website SSL stays `No`/`false`
+until a certificate is really issued, and no database password is shown
+for a database that was not created.
 
 ## API
 

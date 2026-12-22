@@ -95,6 +95,9 @@ func TestWebsiteCreateAndDelete(t *testing.T) {
 	if !resp.OK {
 		t.Fatalf("create failed: %+v", resp)
 	}
+	if !resp.Applied || resp.SSLIssued {
+		t.Fatalf("real create applied=%v ssl_issued=%v, want true/false", resp.Applied, resp.SSLIssued)
+	}
 	root := filepath.Join(base, "www", "example.com", "public_html")
 	mustContain(t, readFile(t, filepath.Join(root, "index.html")), "example.com")
 
@@ -246,6 +249,9 @@ func TestSSLRewrite(t *testing.T) {
 	if !resp.OK {
 		t.Fatalf("ssl.issue failed: %+v", resp)
 	}
+	if !resp.Applied || !resp.SSLIssued {
+		t.Fatalf("real ssl.issue applied=%v ssl_issued=%v, want true/true", resp.Applied, resp.SSLIssued)
+	}
 	root := filepath.Join(base, "www", "example.com", "public_html")
 	mustContain(t, readFile(t, filepath.Join(logDir, "certbot.log")),
 		"certonly --webroot -w "+root+" -d example.com -d www.example.com "+
@@ -314,11 +320,26 @@ func TestDryRunWhenNoSocket(t *testing.T) {
 	t.Setenv("CE_AGENT_LOCAL", "")
 	agent := NewAgent(filepath.Join(base, "data"))
 
-	resp := agent.Call(AgentRequest{Action: "website.create", Domain: "example.com"})
+	// Even with SSL requested + email, a dry-run applies nothing and
+	// issues no certificate.
+	resp := agent.Call(AgentRequest{Action: "website.create", Domain: "example.com",
+		Email: "admin@example.com", SSL: true})
 	if !resp.OK {
 		t.Fatalf("dry-run should be OK: %+v", resp)
 	}
+	if resp.Applied || resp.SSLIssued {
+		t.Fatalf("dry-run applied=%v ssl_issued=%v, want false/false", resp.Applied, resp.SSLIssued)
+	}
 	mustContain(t, resp.Detail, "dry-run", "not present")
+	for _, req := range []AgentRequest{
+		{Action: "ssl.issue", Domain: "example.com", Email: "admin@example.com", SSL: true},
+		{Action: "database.create", Name: "appdb", User: "appuser"},
+	} {
+		r := agent.Call(req)
+		if !r.OK || r.Applied || r.SSLIssued {
+			t.Fatalf("dry-run %s = %+v, want ok, applied=false, ssl_issued=false", req.Action, r)
+		}
+	}
 	if _, err := os.Stat(filepath.Join(base, "www", "example.com")); !os.IsNotExist(err) {
 		t.Fatal("dry-run created files")
 	}
@@ -355,6 +376,9 @@ func TestSocketRoundTrip(t *testing.T) {
 	}
 	if strings.Contains(resp.Detail, "dry-run") {
 		t.Fatalf("socket call reported dry-run: %+v", resp)
+	}
+	if !resp.Applied || resp.SSLIssued {
+		t.Fatalf("socket create applied=%v ssl_issued=%v, want true/false", resp.Applied, resp.SSLIssued)
 	}
 	vhost := readFile(t, filepath.Join(base, "nginx", "sites-available", "ce-socket.example.com"))
 	mustContain(t, vhost, "server_name socket.example.com www.socket.example.com;")

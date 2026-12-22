@@ -1,0 +1,26 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CE Panel — codEEnum</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 100 100%27%3E%3Crect width=%27100%27 height=%27100%27 rx=%2720%27 fill=%27%230c1f3a%27/%3E%3Ctext x=%2750%27 y=%2768%27 font-size=%2752%27 font-family=%27sans-serif%27 font-weight=%27bold%27 fill=%27%231477ff%27 text-anchor=%27middle%27%3ECE%3C/text%3E%3C/svg%3E"><style>/*__CSS__*/</style></head>
+<body>
+<div id="login" class="login"><div class="card">
+<img src="__LOGO__" alt="CE Panel" class="logo" width="150" height="123">
+<h1>CE Panel</h1><p class="muted">by codEEnum · v0.1</p>
+<form id="loginform" onsubmit="event.preventDefault();login()">
+<input id="u" name="username" autocomplete="username" placeholder="Username" value="Agent">
+<input id="p" name="password" type="password" autocomplete="current-password" placeholder="Password">
+<label class="muted"><input type="checkbox" onchange="togglePw(this.checked)"> Show password</label>
+<button type="submit">Login</button></form>
+<form id="setupform" class="hidden" onsubmit="event.preventDefault();setup()">
+<p class="muted">First-run setup: set the Agent password on this server.</p>
+<input id="su" name="username" autocomplete="username" placeholder="Username" value="Agent" readonly>
+<input id="sp1" name="new-password" type="password" autocomplete="new-password" placeholder="New password (12+ characters)">
+<input id="sp2" type="password" autocomplete="new-password" placeholder="Repeat password">
+<label class="muted"><input type="checkbox" onchange="togglePw(this.checked)"> Show password</label>
+<button type="submit">Create Agent and login</button></form>
+<p id="err" class="err"></p></div></div>
+
+<div id="app" class="hidden">
+<aside><img alt="" class="slogo" width="84" height="69"><h2>CE Panel</h2><p class="muted">codEEnum</p>
+<nav id="nav"></nav><button class="ghost" onclick="logout()">Logout</button></aside>
+<main><h1 id="title">Dashboard</h1><div id="view"></div></main></div>
+<script>/*__JS__*/</script></body></html>

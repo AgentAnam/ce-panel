@@ -1,0 +1,26 @@
+# Binary
+/ce-panel
+*.exe
+*.tar.gz
+*.zip
+
+# Runtime data / secrets
+/data/
+store.json
+store.json.bak*
+*.bak
+.env
+*.env
+ce-panel.env
+
+# Keys / credentials
+*.pem
+*.key
+*.p12
+id_rsa*
+id_ed25519*
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

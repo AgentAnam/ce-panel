@@ -6,16 +6,16 @@
 <img src="__LOGO__" alt="CE Panel" class="logo" width="150" height="123">
 <h1>CE Panel</h1><p class="muted">by codEEnum · v1.1</p>
 <form id="loginform" onsubmit="event.preventDefault();login()">
-<input id="u" name="username" autocomplete="username" placeholder="Username" value="Agent">
-<input id="p" name="password" type="password" autocomplete="current-password" placeholder="Password">
-<label class="muted"><input type="checkbox" onchange="togglePw(this.checked)"> Show password</label>
+<label class="field">Username<input id="u" name="username" autocomplete="username" placeholder="Username" value="Agent"></label>
+<label class="field">Password<input id="p" name="password" type="password" autocomplete="current-password" placeholder="Password"></label>
+<label class="muted showpw"><input type="checkbox" onchange="togglePw(this.checked)"> Show password</label>
 <button type="submit">Login</button></form>
 <form id="setupform" class="hidden" onsubmit="event.preventDefault();setup()">
 <p class="muted">First-run setup: set the Agent password on this server.</p>
-<input id="su" name="username" autocomplete="username" placeholder="Username" value="Agent" readonly>
-<input id="sp1" name="new-password" type="password" autocomplete="new-password" placeholder="New password (12+ characters)">
-<input id="sp2" type="password" autocomplete="new-password" placeholder="Repeat password">
-<label class="muted"><input type="checkbox" onchange="togglePw(this.checked)"> Show password</label>
+<label class="field">Username<input id="su" name="username" autocomplete="username" placeholder="Username" value="Agent" readonly></label>
+<label class="field">New password (12+ characters)<input id="sp1" name="new-password" type="password" autocomplete="new-password" placeholder="New password"></label>
+<label class="field">Repeat password<input id="sp2" type="password" autocomplete="new-password" placeholder="Repeat password"></label>
+<label class="muted showpw"><input type="checkbox" onchange="togglePw(this.checked)"> Show password</label>
 <button type="submit">Create Agent and login</button></form>
 <p id="err" class="err"></p></div></div>
 

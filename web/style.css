@@ -14,7 +14,11 @@ nav button.on{background:#123a6b}main{flex:1;padding:26px;overflow:auto}
 .tile,.panel{background:#0c1f3a;border:1px solid #1c4b82;border-radius:14px;padding:18px}
 .tile b{font-size:28px;color:#4dd0a6}table{width:100%;border-collapse:collapse}
 td,th{padding:9px;border-bottom:1px solid #173d68;text-align:left}
-.form{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:14px}
+.form{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:14px;align-items:end}
+label.field{display:block;text-align:left;font-size:13px;color:#8fb3d9}
+label.field input{margin-top:4px}
+label.showpw{display:flex;align-items:center;gap:8px;justify-content:flex-start;margin:8px 0 14px;cursor:pointer;text-align:left}
+label.showpw input[type=checkbox]{width:auto;margin:0;flex:0 0 auto}
 button.small{padding:7px 12px;font-size:13px;margin:2px}
 button.danger{background:linear-gradient(90deg,#b3261e,#d9534f)}
 button.ghost2{background:transparent;border:1px solid #24568f}
@@ -39,13 +43,18 @@ nav button{flex:0 0 auto;width:auto;white-space:nowrap;margin:0;padding:9px 12px
 aside>button.ghost{width:auto;margin-left:auto;padding:9px 12px}
 main{flex:1;width:100%;min-width:0;padding:14px;overflow-x:hidden}
 main h1{font-size:24px;margin:4px 0 14px}
+nav{scroll-padding-inline:12px}
+table,tbody,tr,td{display:block;width:100%}
+table{min-width:0}
+tr:has(>th){display:none}
+tr{border:1px solid #173d68;border-radius:10px;padding:8px 10px;margin-bottom:10px;background:#0a1c34}
+td{border-bottom:0;padding:5px 0;overflow-wrap:anywhere}
+td[data-label]::before{content:attr(data-label);display:block;font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:#8fb3d9;margin-bottom:2px}
+td.actions{display:flex;flex-wrap:wrap;gap:6px;padding-top:8px}
+td.actions button{flex:1 1 auto;min-height:40px;margin:0}
 #view,.panel,.tile{max-width:100%;min-width:0}
 .grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}
 .form{grid-template-columns:1fr}
-.panel{overflow-x:auto;-webkit-overflow-scrolling:touch}
-table{min-width:540px}
-td,th{overflow-wrap:anywhere}
-td.actions{white-space:normal}
 .toolbar>*{max-width:100%}
 .card{padding:24px 18px}
 }

@@ -1,6 +1,7 @@
 const $=s=>document.querySelector(s);
 const pages={dashboard:'Dashboard',websites:'Websites',databases:'Databases',emails:'Email (not live)',dns:'DNS (not live)',files:'File Manager',services:'Services',settings:'Settings',audit:'Audit Log'};
 const fields={emails:['address','quota_mb'],dns:['name','type','value','ttl']};
+function fmtTime(s){const d=new Date(s);return isNaN(d)?String(s??''):d.toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'})}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function api(p,m='GET',b){const r=await fetch(p,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}
 function togglePw(show){['#p','#sp1','#sp2'].forEach(s=>{const el=$(s);if(el)el.type=show?'text':'password'})}
@@ -18,6 +19,7 @@ function show(){const sl=$('.slogo');if(sl&&!sl.src)sl.src=$('.logo').src;$('#lo
 function bind(sel,fn){document.querySelectorAll(sel).forEach(el=>el.addEventListener('click',()=>fn(el)))}
 
 async function go(k){$('#title').textContent=pages[k];document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.k==k));
+ const act=document.querySelector('nav button.on');if(act)act.scrollIntoView({block:'nearest',inline:'center',behavior:'smooth'});
  const v=$('#view');
  try{
   if(k=='dashboard'){const s=await api('/api/stats');v.innerHTML='<div class="grid">'+
@@ -37,19 +39,19 @@ async function go(k){$('#title').textContent=pages[k];document.querySelectorAll(
    <div class="notice" role="note"><b>Not live yet — records only.</b>
    ${what} provisioning is not available in CE Panel yet, so adding is disabled.
    ${detail}</div>
-   <div class="form">${fields[k].map(f=>`<input id="f_${f}" placeholder="${f}" disabled aria-disabled="true">`).join('')}
+   <div class="form">${fields[k].map(f=>`<label class="field">${f}<input id="f_${f}" placeholder="${f}" disabled aria-disabled="true"></label>`).join('')}
    <button disabled aria-disabled="true" class="notlive" title="Disabled until ${what.toLowerCase()} provisioning is available">Add (not live yet)</button></div>
    <table><tr>${fields[k].map(f=>`<th>${f}</th>`).join('')}<th>Status</th><th></th></tr>
-   ${items.length?items.map(i=>`<tr>${fields[k].map(f=>`<td>${esc(i[f])}</td>`).join('')}<td>Pending — not live</td>
-   <td><button class="small danger" data-del="${esc(i.id)}">Delete record</button></td></tr>`).join('')
+   ${items.length?items.map(i=>`<tr>${fields[k].map(f=>`<td data-label="${f}">${esc(i[f])}</td>`).join('')}<td data-label="Status">Pending — not live</td>
+   <td class="actions"><button class="small danger" data-del="${esc(i.id)}">Delete record</button></td></tr>`).join('')
     :`<tr><td colspan="${fields[k].length+2}" class="muted">No records. Adding opens when ${what.toLowerCase()} provisioning is live.</td></tr>`}
    </table></div>`;
    bind('[data-del]',el=>del(k,el.dataset.del))}
   else if(k=='settings'){const s=await api('/api/settings');
-   v.innerHTML=`<div class="panel"><input id="sn" value="${esc(s.panel_name)}"><input id="sp" value="${esc(s.panel_port)}">
+   v.innerHTML=`<div class="panel"><label class="field">Panel name<input id="sn" value="${esc(s.panel_name)}"></label><label class="field">Panel port<input id="sp" type="number" value="${esc(s.panel_port)}"></label>
    <button onclick="saveSettings()">Save</button><p class="muted">Port change applies on restart.</p></div>`}
   else if(k=='audit'){const s=await api('/api/audit');
-   v.innerHTML='<div class="panel"><table>'+s.map(x=>`<tr><td>${esc(x.time)}</td><td>${esc(x.action)}</td><td>${esc(x.detail)}</td></tr>`).join('')+'</table></div>'}
+   v.innerHTML='<div class="panel"><table><tr><th>Time</th><th>Action</th><th>Details</th></tr>'+(s.length?s.map(x=>`<tr><td data-label="Time">${esc(fmtTime(x.time))}</td><td data-label="Action">${esc(x.action)}</td><td data-label="Details" class="wrap">${esc(x.detail)}</td></tr>`).join(''):'<tr><td colspan="3" class="muted">No audit entries yet.</td></tr>')+'</table></div>'}
  }catch(e){v.innerHTML='<p class="err">'+esc(e.message)+'</p>'}}
 async function add(k){if(fields[k]){alert('Not live yet: email and DNS are records only and adding is disabled until provisioning is available.');return}
  const b={};fields[k].forEach(f=>b[f]=$('#f_'+f).value);
@@ -61,13 +63,13 @@ async function saveSettings(){await api('/api/settings','POST',{panel_name:$('#s
 /* Websites */
 async function viewWebsites(v){const items=await api('/api/websites');window._sites=items;
  v.innerHTML=`<div class="panel"><div class="form">
-  <input id="w_domain" placeholder="Domain, e.g. example.com">
-  <input id="w_email" type="email" placeholder="SSL email (optional)">
+  <label class="field">Domain<input id="w_domain" placeholder="e.g. example.com"></label>
+  <label class="field">SSL email (optional)<input id="w_email" type="email" placeholder="you@example.com"></label>
   <button id="w_create">Create website</button></div>
   <p class="muted">Document root is created automatically. Give an SSL email to issue a certificate at creation, or use the SSL button later. SSL shows Yes only after a certificate is really issued; a site the agent did not apply (dry-run) stays Pending (dry-run) with SSL No.</p>
   <table><tr><th>Domain</th><th>Root</th><th>SSL</th><th>Status</th><th></th></tr>
-  ${items.map((i,n)=>`<tr><td>${esc(i.domain)}</td><td class="wrap">${esc(i.root)}</td>
-   <td>${i.ssl===true&&i.provisioned!==false?'Yes':'No'}</td><td>${esc(i.status||'pending (dry-run)')}${i.agent_detail?`<div class="muted wrap">${esc(i.agent_detail)}</div>`:''}${i.ssl_error?`<div class="muted wrap">${esc(i.ssl_error)}</div>`:''}</td>
+  ${items.map((i,n)=>`<tr><td data-label="Domain">${esc(i.domain)}</td><td data-label="Root" class="wrap">${esc(i.root)}</td>
+   <td data-label="SSL">${i.ssl===true&&i.provisioned!==false?'Yes':'No'}</td><td data-label="Status">${esc(i.status||'pending (dry-run)')}${i.agent_detail?`<div class="muted wrap">${esc(i.agent_detail)}</div>`:''}${i.ssl_error?`<div class="muted wrap">${esc(i.ssl_error)}</div>`:''}</td>
    <td class="actions"><button class="small" data-ssl="${n}">SSL</button>
    <button class="small danger" data-wdel="${n}">Delete</button></td></tr>`).join('')}
   </table></div>`;
@@ -90,15 +92,15 @@ async function viewWebsites(v){const items=await api('/api/websites');window._si
 async function viewDatabases(v){const items=await api('/api/databases');
  const pw=window._dbPw;window._dbPw=null;
  v.innerHTML=`<div class="panel"><div class="form">
-  <input id="d_name" placeholder="Database name">
-  <input id="d_user" placeholder="Database user">
-  <input id="d_pw" type="password" autocomplete="new-password" placeholder="Password (optional, blank = generate)">
+  <label class="field">Database name<input id="d_name" placeholder="e.g. wordpress"></label>
+  <label class="field">Database user<input id="d_user" placeholder="e.g. wp_user"></label>
+  <label class="field">Password (optional, blank = generate)<input id="d_pw" type="password" autocomplete="new-password" placeholder="Leave blank to generate"></label>
   <button id="d_create">Create database</button></div>
   ${pw?`<div class="pwbox"><b>Database password (shown once, save it now):</b>
    <code>${esc(pw)}</code><button class="small" onclick="this.parentElement.remove()">Dismiss</button></div>`:''}
   <table><tr><th>Name</th><th>User</th><th>Status</th><th></th></tr>
-  ${items.map(i=>`<tr><td>${esc(i.name)}</td><td>${esc(i.user)}</td><td>${esc(i.status||'pending (dry-run)')}${i.agent_detail?`<div class="muted wrap">${esc(i.agent_detail)}</div>`:''}</td>
-   <td><button class="small danger" data-ddel="${esc(i.id)}" data-name="${esc(i.name)}">Delete</button></td></tr>`).join('')}
+  ${items.map(i=>`<tr><td data-label="Name">${esc(i.name)}</td><td data-label="User">${esc(i.user)}</td><td data-label="Status">${esc(i.status||'pending (dry-run)')}${i.agent_detail?`<div class="muted wrap">${esc(i.agent_detail)}</div>`:''}</td>
+   <td class="actions"><button class="small danger" data-ddel="${esc(i.id)}" data-name="${esc(i.name)}">Delete</button></td></tr>`).join('')}
   </table></div>`;
  $('#d_create').addEventListener('click',async e=>{e.target.disabled=true;
   try{const r=await api('/api/databases','POST',{name:$('#d_name').value.trim(),
@@ -114,7 +116,7 @@ async function viewDatabases(v){const items=await api('/api/databases');
 /* Services */
 async function viewServices(v){const s=await api('/api/services');window._svcs=s;
  v.innerHTML='<div class="panel"><table><tr><th>Service</th><th>Status</th><th></th></tr>'+
-  s.map((x,n)=>`<tr><td>${esc(x.name)}</td><td>${esc(x.status)}</td>
+  s.map((x,n)=>`<tr><td data-label="Service">${esc(x.name)}</td><td data-label="Status">${esc(x.status)}</td>
    <td class="actions"><button class="small" data-op="restart" data-n="${n}">Restart</button>
    <button class="small" data-op="reload" data-n="${n}">Reload</button></td></tr>`).join('')+
   '</table></div>';
@@ -138,8 +140,8 @@ async function viewFiles(v){const cur=(window._fp||'').replace(/^\//,'');
    <label class="upload">Upload<input id="f_upload" type="file" class="hidden"></label>
   </div><div id="editor"></div>
   <table><tr><th>Name</th><th>Size</th><th>Modified</th><th></th></tr>
-  ${d.items.map((i,n)=>`<tr><td class="wrap">${i.dir?'[folder]':'[file]'} ${esc(i.name)}${i.symlink?' (link)':''}</td>
-   <td>${i.dir?'':esc(i.size)}</td><td>${esc((i.modified||'').replace('T',' ').slice(0,19))}</td>
+  ${d.items.map((i,n)=>`<tr><td data-label="Name" class="wrap">${i.dir?'[folder]':'[file]'} ${esc(i.name)}${i.symlink?' (link)':''}</td>
+   <td data-label="Size">${i.dir?'':esc(i.size)}</td><td data-label="Modified">${esc(fmtTime(i.modified))}</td>
    <td class="actions">${i.dir?`<button class="small" data-open="${n}">Open</button>`
      :`<button class="small" data-edit="${n}">Edit</button>`}
    <button class="small" data-rename="${n}">Rename</button>

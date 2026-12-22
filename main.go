@@ -1,9 +1,14 @@
-// CE Panel MVP v0.1 — codEEnum. Own code, AGPL-3.0.
-// Single Go binary, stdlib only, embedded UI, JSON store (TODO: SQLite).
+// CE Panel v1.1 — codEEnum. Own code, AGPL-3.0.
+// Single Go binary, stdlib only, embedded UI, JSON store.
+// Privileged work (vhosts, databases, SSL, services) goes through the
+// root agent (agent.go) via typed AgentRequest/AgentResponse calls;
+// this process never builds shell strings.
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -12,10 +17,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -24,6 +32,8 @@ import (
 	"sync"
 	"time"
 )
+
+const version = "v1.1"
 
 //go:embed web
 var webFS embed.FS
@@ -121,12 +131,82 @@ type Store struct {
 	sessions map[string]time.Time `json:"-"`
 }
 
-var collections = []string{"websites", "databases", "emails", "dns"}
-var domainRe = regexp.MustCompile(`^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$`)
+var (
+	domainRe           = regexp.MustCompile(`^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$`)
+	panelDBIdentRe     = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
+	panelServiceNameRe = regexp.MustCompile(`^[A-Za-z0-9@._-]{1,64}$`)
+)
 
-func hashPw(salt, pw string) string {
+// Password hashing: PBKDF2-HMAC-SHA256 (Go stdlib crypto/pbkdf2, zero
+// dependencies). 600000 iterations (OWASP level for SHA256) measured
+// ~188ms on the build machine; on a 1-vCPU server expect roughly
+// 0.5-1s per login — acceptable for a single-admin panel, and login
+// throttling caps guessing. Stored format is versioned and
+// self-contained, with the iteration count in the stored string:
+//
+//	pbkdf2-sha256$<iterations>$<saltHex>$<hashHex>
+//
+// The legacy format (bare hex of sha256(salt + ":" + pw), salt in the
+// separate Salt field) is still verified so existing installs keep
+// logging in; a successful legacy login is transparently rehashed.
+const pbkdf2Iterations = 600000
+
+func hashPw(pw string) (saltHex, stored string) {
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		log.Fatalf("crypto/rand: %v", err)
+	}
+	key, err := pbkdf2.Key(sha256.New, pw, salt, pbkdf2Iterations, 32)
+	if err != nil {
+		log.Fatalf("pbkdf2: %v", err)
+	}
+	saltHex = hex.EncodeToString(salt)
+	return saltHex, fmt.Sprintf("pbkdf2-sha256$%d$%s$%s",
+		pbkdf2Iterations, saltHex, hex.EncodeToString(key))
+}
+
+// legacyHashPw is the pre-PBKDF2 format, kept only to verify (and then
+// rehash) passwords stored by older versions. Never store new ones.
+func legacyHashPw(salt, pw string) string {
 	h := sha256.Sum256([]byte(salt + ":" + pw))
 	return hex.EncodeToString(h[:])
+}
+
+// verifyPw checks pw against the stored admin hash. needsRehash is true
+// when the password is correct but stored in the legacy format or with
+// fewer iterations than current policy.
+func verifyPw(stored, legacySalt, pw string) (ok, needsRehash bool) {
+	if strings.HasPrefix(stored, "pbkdf2-sha256$") {
+		parts := strings.Split(stored, "$")
+		if len(parts) != 4 {
+			return false, false
+		}
+		iter, err := strconv.Atoi(parts[1])
+		if err != nil || iter < 1 || iter > 5000000 {
+			return false, false
+		}
+		salt, err := hex.DecodeString(parts[2])
+		if err != nil || len(salt) < 8 {
+			return false, false
+		}
+		want, err := hex.DecodeString(parts[3])
+		if err != nil || len(want) != 32 {
+			return false, false
+		}
+		key, err := pbkdf2.Key(sha256.New, pw, salt, iter, 32)
+		if err != nil {
+			return false, false
+		}
+		if subtle.ConstantTimeCompare(key, want) != 1 {
+			return false, false
+		}
+		return true, iter < pbkdf2Iterations
+	}
+	// Legacy bare-hex sha256(salt:pw).
+	if subtle.ConstantTimeCompare([]byte(legacyHashPw(legacySalt, pw)), []byte(stored)) == 1 {
+		return true, true
+	}
+	return false, false
 }
 func randHex(n int) string {
 	b := make([]byte, n)
@@ -154,8 +234,8 @@ func loadStore(dir string) *Store {
 			if len(pw) < 12 {
 				log.Fatal("CE_ADMIN_PASSWORD is set but under 12 characters; use a strong password (12+) or unset it and use first-run setup")
 			}
-			s.Admin.User, s.Admin.Salt = "Agent", randHex(16)
-			s.Admin.Hash = hashPw(s.Admin.Salt, pw)
+			s.Admin.User = "Agent"
+			s.Admin.Salt, s.Admin.Hash = hashPw(pw)
 		}
 	}
 	// Verify the store can actually be written before serving anything.
@@ -193,6 +273,95 @@ type App struct {
 	s       *Store
 	dataDir string
 	agent   *Agent
+	// Login throttling state (in-memory; a restart clears lockouts).
+	failMu     sync.Mutex
+	loginFails map[string]*loginAttempt
+}
+
+type loginAttempt struct {
+	count       int
+	windowStart time.Time
+	lockedUntil time.Time
+}
+
+// Login throttle policy: 5 failures for one IP+username within 15
+// minutes locks further attempts for 5 minutes (HTTP 429).
+const (
+	loginMaxFails = 5
+	loginWindow   = 15 * time.Minute
+	loginLockout  = 5 * time.Minute
+)
+
+func loginKey(r *http.Request, user string) string {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		ip = r.RemoteAddr
+	}
+	return ip + "|" + strings.ToLower(strings.TrimSpace(user))
+}
+
+// loginLocked returns seconds remaining if this IP+username is locked.
+func (a *App) loginLocked(key string) int {
+	a.failMu.Lock()
+	defer a.failMu.Unlock()
+	if att := a.loginFails[key]; att != nil {
+		if d := time.Until(att.lockedUntil); d > 0 {
+			return int(d.Seconds()) + 1
+		}
+	}
+	return 0
+}
+
+func (a *App) loginFailed(key string) {
+	a.failMu.Lock()
+	defer a.failMu.Unlock()
+	if a.loginFails == nil {
+		a.loginFails = map[string]*loginAttempt{}
+	}
+	// Prune stale entries so the map cannot grow without bound.
+	if len(a.loginFails) > 1000 {
+		now := time.Now()
+		for k, att := range a.loginFails {
+			if now.After(att.lockedUntil) && now.Sub(att.windowStart) > loginWindow {
+				delete(a.loginFails, k)
+			}
+		}
+	}
+	att := a.loginFails[key]
+	if att == nil || time.Since(att.windowStart) > loginWindow {
+		att = &loginAttempt{windowStart: time.Now()}
+		a.loginFails[key] = att
+	}
+	att.count++
+	if att.count >= loginMaxFails {
+		att.lockedUntil = time.Now().Add(loginLockout)
+		att.count = 0
+		att.windowStart = time.Now()
+	}
+}
+
+func (a *App) loginSucceeded(key string) {
+	a.failMu.Lock()
+	defer a.failMu.Unlock()
+	delete(a.loginFails, key)
+}
+
+func newApp(dataDir string) *App {
+	os.MkdirAll(filepath.Join(dataDir, "www"), 0755)
+	os.MkdirAll(filepath.Join(dataDir, "generated"), 0755)
+	a := &App{s: loadStore(dataDir), dataDir: dataDir, agent: NewAgent(dataDir)}
+	os.MkdirAll(a.wwwRoot(), 0755)
+	return a
+}
+
+// wwwRoot is the file-manager root and the base for default website
+// roots: CE_WWW_DIR when set (production, e.g. /var/www), else
+// <dataDir>/www.
+func (a *App) wwwRoot() string {
+	if v := strings.TrimSpace(os.Getenv("CE_WWW_DIR")); v != "" {
+		return filepath.Clean(v)
+	}
+	return filepath.Join(a.dataDir, "www")
 }
 
 func jsonOut(w http.ResponseWriter, code int, v any) {
@@ -200,17 +369,33 @@ func jsonOut(w http.ResponseWriter, code int, v any) {
 	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(v)
 }
+func errOut(w http.ResponseWriter, code int, msg string) {
+	jsonOut(w, code, map[string]string{"error": msg})
+}
 
 // persist saves the store and reports failure to the client instead of
 // claiming success for a change that would vanish on restart.
+// Caller must hold a.s.mu.
 func (a *App) persist(w http.ResponseWriter) bool {
 	if err := a.s.save(); err != nil {
 		log.Printf("store save failed: %v", err)
-		jsonOut(w, 500, map[string]string{"error": "could not save panel data; check data dir permissions"})
+		errOut(w, 500, "could not save panel data; check data dir permissions")
 		return false
 	}
 	return true
 }
+
+// auditSave records an audit entry outside a store-locked section
+// (file manager, service actions) and persists it best-effort.
+func (a *App) auditSave(action, detail string) {
+	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
+	a.s.audit(action, detail)
+	if err := a.s.save(); err != nil {
+		log.Printf("store save failed: %v", err)
+	}
+}
+
 func (a *App) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		c, err := r.Cookie("ce_session")
@@ -218,7 +403,7 @@ func (a *App) auth(next http.HandlerFunc) http.HandlerFunc {
 		exp, ok := a.s.sessions[cValue(c, err)]
 		a.s.mu.Unlock()
 		if err != nil || !ok || time.Now().After(exp) {
-			jsonOut(w, 401, map[string]string{"error": "login required"})
+			errOut(w, 401, "login required")
 			return
 		}
 		next(w, r)
@@ -229,6 +414,116 @@ func cValue(c *http.Cookie, err error) string {
 		return ""
 	}
 	return c.Value
+}
+
+// decodeJSON reads a bounded JSON body.
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(v); err != nil {
+		errOut(w, 400, "bad json")
+		return false
+	}
+	return true
+}
+
+func panelValidEmail(s string) bool {
+	if strings.Count(s, "@") != 1 || strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	local, domain, _ := strings.Cut(s, "@")
+	return local != "" && domainRe.MatchString(domain)
+}
+
+// generateDBPassword returns a 24-character password from a
+// shell/SQL-friendly alphabet (no quotes or backslashes).
+func generateDBPassword() string {
+	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789-_"
+	b := make([]byte, 24)
+	rand.Read(b)
+	for i, v := range b {
+		b[i] = alphabet[int(v)%len(alphabet)]
+	}
+	return string(b)
+}
+
+func recStr(r Record, key string) string {
+	if v, ok := r[key].(string); ok {
+		return v
+	}
+	if r[key] == nil {
+		return ""
+	}
+	return fmt.Sprint(r[key])
+}
+
+// agentCall runs one typed agent action and normalises the error text.
+func (a *App) agentCall(req AgentRequest) AgentResponse {
+	if a.agent == nil {
+		return AgentResponse{OK: false, Error: "agent unavailable"}
+	}
+	resp := a.agent.Call(req)
+	if !resp.OK && strings.TrimSpace(resp.Error) == "" {
+		resp.Error = "agent action failed: " + req.Action
+	}
+	return resp
+}
+
+// agentFail surfaces an agent failure as 502. Callers must not have
+// mutated the store yet, so panel state stays consistent with reality.
+func agentFail(w http.ResponseWriter, resp AgentResponse) {
+	jsonOut(w, 502, map[string]string{"error": resp.Error, "detail": resp.Detail})
+}
+
+// snapshot/restore let a handler roll back an in-memory mutation when
+// persisting fails. Caller must hold a.s.mu.
+func (a *App) snapshot(coll string) ([]Record, []Record) {
+	return append([]Record(nil), a.s.Data[coll]...), append([]Record(nil), a.s.Audit...)
+}
+func (a *App) restore(coll string, items, audit []Record) {
+	a.s.Data[coll] = items
+	a.s.Audit = audit
+}
+
+// findRecord returns a copy of the record and its index, or -1.
+// Caller must hold a.s.mu.
+func (a *App) findRecord(coll, id string) (Record, int) {
+	for i, it := range a.s.Data[coll] {
+		if recStr(it, "id") == id {
+			cp := Record{}
+			for k, v := range it {
+				cp[k] = v
+			}
+			return cp, i
+		}
+	}
+	return nil, -1
+}
+
+// removeRecord deletes by id. Caller must hold a.s.mu.
+func (a *App) removeRecord(coll, id string) bool {
+	items := a.s.Data[coll]
+	out := make([]Record, 0, len(items))
+	found := false
+	for _, it := range items {
+		if recStr(it, "id") == id {
+			found = true
+			continue
+		}
+		out = append(out, it)
+	}
+	if found {
+		a.s.Data[coll] = out
+	}
+	return found
+}
+
+func (a *App) listRecords(w http.ResponseWriter, coll string) {
+	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
+	items := a.s.Data[coll]
+	if items == nil {
+		items = []Record{}
+	}
+	jsonOut(w, 200, items)
 }
 
 // setup handles first-run admin creation. GET reports whether setup is
@@ -243,32 +538,32 @@ func (a *App) setup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != "POST" {
-		jsonOut(w, 405, map[string]string{"error": "method not allowed"})
+		errOut(w, 405, "method not allowed")
 		return
 	}
 	if exists {
-		jsonOut(w, 409, map[string]string{"error": "admin already set up"})
+		errOut(w, 409, "admin already set up")
 		return
 	}
 	var in struct{ User, Password, Confirm string }
 	if json.NewDecoder(r.Body).Decode(&in) != nil {
-		jsonOut(w, 400, map[string]string{"error": "bad json"})
+		errOut(w, 400, "bad json")
 		return
 	}
 	if in.User != "" && in.User != "Agent" {
-		jsonOut(w, 400, map[string]string{"error": "username is fixed to Agent"})
+		errOut(w, 400, "username is fixed to Agent")
 		return
 	}
 	if len(in.Password) < 12 {
-		jsonOut(w, 400, map[string]string{"error": "password must be 12+ characters"})
+		errOut(w, 400, "password must be 12+ characters")
 		return
 	}
 	if in.Confirm != "" && in.Confirm != in.Password {
-		jsonOut(w, 400, map[string]string{"error": "passwords do not match"})
+		errOut(w, 400, "passwords do not match")
 		return
 	}
-	a.s.Admin.User, a.s.Admin.Salt = "Agent", randHex(16)
-	a.s.Admin.Hash = hashPw(a.s.Admin.Salt, in.Password)
+	a.s.Admin.User = "Agent"
+	a.s.Admin.Salt, a.s.Admin.Hash = hashPw(in.Password)
 	a.s.audit("setup", "admin created")
 	if !a.persist(w) {
 		a.s.Admin.User, a.s.Admin.Salt, a.s.Admin.Hash = "", "", ""
@@ -289,16 +584,30 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	a.s.mu.Lock()
 	defer a.s.mu.Unlock()
 	if a.s.Admin.User == "" {
-		jsonOut(w, 409, map[string]string{"error": "first-run setup required"})
+		errOut(w, 409, "first-run setup required")
 		return
 	}
-	ok := in.User == a.s.Admin.User &&
-		subtle.ConstantTimeCompare([]byte(hashPw(a.s.Admin.Salt, in.Password)), []byte(a.s.Admin.Hash)) == 1
+	key := loginKey(r, in.User)
+	if wait := a.loginLocked(key); wait > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(wait))
+		errOut(w, 429, "too many failed logins; try again later")
+		return
+	}
+	pwOK, needsRehash := verifyPw(a.s.Admin.Hash, a.s.Admin.Salt, in.Password)
+	ok := in.User == a.s.Admin.User && pwOK
 	if !ok {
+		a.loginFailed(key)
 		a.s.audit("login_failed", in.User)
 		_ = a.s.save()
-		jsonOut(w, 401, map[string]string{"error": "invalid credentials"})
+		errOut(w, 401, "invalid credentials")
 		return
+	}
+	a.loginSucceeded(key)
+	if needsRehash {
+		// Transparent upgrade of a legacy/low-iteration hash; the
+		// persist() below saves it with the login audit entry.
+		a.s.Admin.Salt, a.s.Admin.Hash = hashPw(in.Password)
+		a.s.audit("password_rehashed", in.User)
 	}
 	tok := randHex(32)
 	a.s.sessions[tok] = time.Now().Add(12 * time.Hour)
@@ -319,121 +628,889 @@ func (a *App) logout(w http.ResponseWriter, r *http.Request) {
 	jsonOut(w, 200, map[string]string{"ok": "logged out"})
 }
 
-// Generic CRUD for websites/databases/emails/dns
+// ---- Websites -----------------------------------------------------------
+
+func (a *App) websites(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case "GET":
+		a.listRecords(w, "websites")
+	case "POST":
+		a.createWebsite(w, r)
+	case "DELETE":
+		a.deleteWebsite(w, r)
+	default:
+		errOut(w, 405, "method not allowed")
+	}
+}
+
+func (a *App) createWebsite(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Domain     string `json:"domain"`
+		Root       string `json:"root"`
+		Email      string `json:"email"`
+		SSLEmail   string `json:"ssl_email"`
+		PHPVersion string `json:"php_version"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	domain := strings.ToLower(strings.TrimSpace(in.Domain))
+	email := strings.TrimSpace(in.Email)
+	if email == "" {
+		email = strings.TrimSpace(in.SSLEmail)
+	}
+	if !domainRe.MatchString(domain) {
+		errOut(w, 400, "valid domain required")
+		return
+	}
+	if email != "" && !panelValidEmail(email) {
+		errOut(w, 400, "valid SSL email required")
+		return
+	}
+	root := strings.TrimSpace(in.Root)
+	if root == "" {
+		// Default document root under the web root base.
+		root = filepath.Join(a.wwwRoot(), domain, "public_html")
+	} else {
+		root = filepath.Clean(root)
+		if !filepath.IsAbs(root) || root == string(filepath.Separator) ||
+			strings.ContainsAny(root, ";\n\r{}$`") {
+			errOut(w, 400, "safe absolute root path required")
+			return
+		}
+	}
+	// Duplicate check before doing any privileged work.
+	a.s.mu.Lock()
+	for _, it := range a.s.Data["websites"] {
+		if strings.EqualFold(recStr(it, "domain"), domain) {
+			a.s.mu.Unlock()
+			errOut(w, 409, "website already exists: "+domain)
+			return
+		}
+	}
+	a.s.mu.Unlock()
+
+	// Agent first: if it fails, nothing is saved (clean state, retryable).
+	resp := a.agentCall(AgentRequest{
+		Action: "website.create", Domain: domain, Root: root,
+		Email: email, SSL: email != "",
+	})
+	if !resp.OK {
+		a.auditSave("create_websites_failed", domain+": "+resp.Error)
+		agentFail(w, resp)
+		return
+	}
+	rec := Record{
+		"id": randHex(6), "domain": domain, "root": root,
+		"email": email, "ssl": email != "", "status": "active",
+		"agent_detail": resp.Detail, "created": time.Now().Format(time.RFC3339),
+	}
+	if v := strings.TrimSpace(in.PHPVersion); v != "" {
+		rec["php_version"] = v
+	}
+	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
+	for _, it := range a.s.Data["websites"] { // re-check under lock
+		if strings.EqualFold(recStr(it, "domain"), domain) {
+			errOut(w, 409, "website already exists: "+domain)
+			return
+		}
+	}
+	oldItems, oldAudit := a.snapshot("websites")
+	a.s.Data["websites"] = append(a.s.Data["websites"], rec)
+	a.s.audit("create_websites", domain)
+	if !a.persist(w) {
+		a.restore("websites", oldItems, oldAudit)
+		return
+	}
+	jsonOut(w, 201, rec)
+}
+
+func (a *App) deleteWebsite(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	a.s.mu.Lock()
+	rec, _ := a.findRecord("websites", id)
+	a.s.mu.Unlock()
+	if rec == nil {
+		errOut(w, 404, "not found")
+		return
+	}
+	domain, root := recStr(rec, "domain"), recStr(rec, "root")
+	// Agent first: on failure keep the record so the user can retry.
+	resp := a.agentCall(AgentRequest{Action: "website.delete", Domain: domain, Root: root})
+	if !resp.OK {
+		a.auditSave("delete_websites_failed", domain+": "+resp.Error)
+		agentFail(w, resp)
+		return
+	}
+	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
+	oldItems, oldAudit := a.snapshot("websites")
+	if !a.removeRecord("websites", id) {
+		errOut(w, 404, "not found")
+		return
+	}
+	a.s.audit("delete_websites", domain)
+	if !a.persist(w) {
+		a.restore("websites", oldItems, oldAudit)
+		return
+	}
+	jsonOut(w, 200, map[string]any{"ok": "deleted", "detail": resp.Detail})
+}
+
+// issueSSL handles POST /api/websites/ssl {id, email}.
+func (a *App) issueSSL(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		errOut(w, 405, "method not allowed")
+		return
+	}
+	var in struct {
+		ID    string `json:"id"`
+		Email string `json:"email"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	a.s.mu.Lock()
+	rec, _ := a.findRecord("websites", in.ID)
+	a.s.mu.Unlock()
+	if rec == nil {
+		errOut(w, 404, "website not found")
+		return
+	}
+	email := strings.TrimSpace(in.Email)
+	if email == "" {
+		email = recStr(rec, "email")
+	}
+	if !panelValidEmail(email) {
+		errOut(w, 400, "valid SSL email required")
+		return
+	}
+	domain, root := recStr(rec, "domain"), recStr(rec, "root")
+	resp := a.agentCall(AgentRequest{
+		Action: "ssl.issue", Domain: domain, Root: root, Email: email, SSL: true,
+	})
+	if !resp.OK {
+		a.auditSave("ssl_issue_failed", domain+": "+resp.Error)
+		agentFail(w, resp)
+		return
+	}
+	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
+	_, idx := a.findRecord("websites", in.ID)
+	if idx < 0 {
+		errOut(w, 404, "website not found")
+		return
+	}
+	oldItems, oldAudit := a.snapshot("websites")
+	// Deep-copy the record being mutated so restore is exact.
+	updated := Record{}
+	for k, v := range a.s.Data["websites"][idx] {
+		updated[k] = v
+	}
+	updated["ssl"] = true
+	updated["email"] = email
+	updated["status"] = "active"
+	updated["agent_detail"] = resp.Detail
+	a.s.Data["websites"][idx] = updated
+	a.s.audit("ssl_issue", domain)
+	if !a.persist(w) {
+		a.restore("websites", oldItems, oldAudit)
+		return
+	}
+	jsonOut(w, 200, updated)
+}
+
+// ---- Databases ----------------------------------------------------------
+
+func (a *App) databases(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case "GET":
+		a.listRecords(w, "databases")
+	case "POST":
+		a.createDatabase(w, r)
+	case "DELETE":
+		a.deleteDatabase(w, r)
+	default:
+		errOut(w, 405, "method not allowed")
+	}
+}
+
+func (a *App) createDatabase(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Name     string `json:"name"`
+		User     string `json:"user"`
+		Password string `json:"password"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	name := strings.TrimSpace(in.Name)
+	user := strings.TrimSpace(in.User)
+	if user == "" {
+		user = name
+	}
+	if !panelDBIdentRe.MatchString(name) {
+		errOut(w, 400, "database name must be letters, digits or underscore (max 64)")
+		return
+	}
+	if !panelDBIdentRe.MatchString(user) {
+		errOut(w, 400, "database user must be letters, digits or underscore (max 64)")
+		return
+	}
+	a.s.mu.Lock()
+	for _, it := range a.s.Data["databases"] {
+		if recStr(it, "name") == name {
+			a.s.mu.Unlock()
+			errOut(w, 409, "database already exists: "+name)
+			return
+		}
+	}
+	a.s.mu.Unlock()
+
+	// Blank password: generate one here and hand it to the agent, so
+	// the database is created with a password we can show once. (In
+	// dry-run mode the agent applies nothing and returns no password.)
+	pw := in.Password
+	if pw == "" {
+		pw = generateDBPassword()
+	}
+	resp := a.agentCall(AgentRequest{
+		Action: "database.create", Name: name, User: user, Password: pw,
+	})
+	if !resp.OK {
+		a.auditSave("create_databases_failed", name+": "+resp.Error)
+		agentFail(w, resp)
+		return
+	}
+	// The password is returned once (db_password) and never stored.
+	if resp.Password != "" {
+		pw = resp.Password
+	}
+	rec := Record{
+		"id": randHex(6), "name": name, "user": user, "status": "active",
+		"agent_detail": resp.Detail, "created": time.Now().Format(time.RFC3339),
+	}
+	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
+	for _, it := range a.s.Data["databases"] {
+		if recStr(it, "name") == name {
+			errOut(w, 409, "database already exists: "+name)
+			return
+		}
+	}
+	oldItems, oldAudit := a.snapshot("databases")
+	a.s.Data["databases"] = append(a.s.Data["databases"], rec)
+	a.s.audit("create_databases", name+" ("+user+")")
+	if !a.persist(w) {
+		a.restore("databases", oldItems, oldAudit)
+		return
+	}
+	out := Record{}
+	for k, v := range rec {
+		out[k] = v
+	}
+	out["db_password"] = pw
+	jsonOut(w, 201, out)
+}
+
+func (a *App) deleteDatabase(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	a.s.mu.Lock()
+	rec, _ := a.findRecord("databases", id)
+	a.s.mu.Unlock()
+	if rec == nil {
+		errOut(w, 404, "not found")
+		return
+	}
+	name, user := recStr(rec, "name"), recStr(rec, "user")
+	resp := a.agentCall(AgentRequest{Action: "database.delete", Name: name, User: user})
+	if !resp.OK {
+		a.auditSave("delete_databases_failed", name+": "+resp.Error)
+		agentFail(w, resp)
+		return
+	}
+	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
+	oldItems, oldAudit := a.snapshot("databases")
+	if !a.removeRecord("databases", id) {
+		errOut(w, 404, "not found")
+		return
+	}
+	a.s.audit("delete_databases", name)
+	if !a.persist(w) {
+		a.restore("databases", oldItems, oldAudit)
+		return
+	}
+	jsonOut(w, 200, map[string]any{"ok": "deleted", "detail": resp.Detail})
+}
+
+// ---- Services -----------------------------------------------------------
+
+func (a *App) services(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case "GET":
+		resp := a.agentCall(AgentRequest{Action: "service.status"})
+		if !resp.OK {
+			agentFail(w, resp)
+			return
+		}
+		svcs := resp.Services
+		if svcs == nil {
+			svcs = []Record{}
+		}
+		jsonOut(w, 200, svcs)
+	case "POST":
+		var in struct {
+			Name string `json:"name"`
+			Op   string `json:"op"`
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		name := strings.TrimSpace(in.Name)
+		op := strings.ToLower(strings.TrimSpace(in.Op))
+		if !panelServiceNameRe.MatchString(name) {
+			errOut(w, 400, "valid service name required")
+			return
+		}
+		switch op {
+		case "restart", "reload", "start", "stop":
+		default:
+			errOut(w, 400, "op must be restart, reload, start or stop")
+			return
+		}
+		resp := a.agentCall(AgentRequest{Action: "service.action", Service: name, Op: op})
+		if !resp.OK {
+			a.auditSave("service_action_failed", op+" "+name+": "+resp.Error)
+			agentFail(w, resp)
+			return
+		}
+		a.auditSave("service_action", op+" "+name)
+		jsonOut(w, 200, map[string]any{
+			"ok": true, "name": name, "op": op, "detail": resp.Detail,
+		})
+	default:
+		errOut(w, 405, "method not allowed")
+	}
+}
+
+// ---- Generic CRUD (emails, dns) -----------------------------------------
+
 func (a *App) crud(coll string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		a.s.mu.Lock()
-		defer a.s.mu.Unlock()
-		items := a.s.Data[coll]
 		switch r.Method {
 		case "GET":
-			if items == nil {
-				items = []Record{}
-			}
-			jsonOut(w, 200, items)
+			a.listRecords(w, coll)
 		case "POST":
 			var rec Record
-			if json.NewDecoder(r.Body).Decode(&rec) != nil {
-				jsonOut(w, 400, map[string]string{"error": "bad json"})
+			if !decodeJSON(w, r, &rec) {
 				return
 			}
 			if err := validate(coll, rec); err != "" {
-				jsonOut(w, 400, map[string]string{"error": err})
+				errOut(w, 400, err)
 				return
 			}
+			delete(rec, "password") // never store plaintext passwords
 			rec["id"] = randHex(6)
 			rec["created"] = time.Now().Format(time.RFC3339)
 			if rec["status"] == nil {
 				rec["status"] = "active"
 			}
-			a.s.Data[coll] = append(items, rec)
+			a.s.mu.Lock()
+			defer a.s.mu.Unlock()
+			oldItems, oldAudit := a.snapshot(coll)
+			a.s.Data[coll] = append(a.s.Data[coll], rec)
 			a.s.audit("create_"+coll, fmt.Sprint(rec["domain"], rec["name"], rec["address"]))
 			if !a.persist(w) {
+				a.restore(coll, oldItems, oldAudit)
 				return
-			}
-			// Dry-run vhost for websites
-			if coll == "websites" {
-				if p, err := a.agent.GenerateVhost(fmt.Sprint(rec["domain"]), fmt.Sprint(rec["root"])); err == nil {
-					rec["vhost_dry_run"] = p
-				}
 			}
 			jsonOut(w, 201, rec)
 		case "DELETE":
 			id := r.URL.Query().Get("id")
-			out := items[:0]
-			found := false
-			for _, it := range items {
-				if it["id"] == id {
-					found = true
-					continue
-				}
-				out = append(out, it)
-			}
-			if !found {
-				jsonOut(w, 404, map[string]string{"error": "not found"})
+			a.s.mu.Lock()
+			defer a.s.mu.Unlock()
+			oldItems, oldAudit := a.snapshot(coll)
+			if !a.removeRecord(coll, id) {
+				errOut(w, 404, "not found")
 				return
 			}
-			a.s.Data[coll] = out
 			a.s.audit("delete_"+coll, id)
 			if !a.persist(w) {
+				a.restore(coll, oldItems, oldAudit)
 				return
 			}
 			jsonOut(w, 200, map[string]string{"ok": "deleted"})
 		default:
-			jsonOut(w, 405, map[string]string{"error": "method not allowed"})
+			errOut(w, 405, "method not allowed")
 		}
 	}
 }
 func validate(coll string, r Record) string {
-	get := func(k string) string { return strings.TrimSpace(fmt.Sprint(r[k])) }
+	get := func(k string) string { return strings.TrimSpace(recStr(r, k)) }
 	switch coll {
-	case "websites":
-		if !domainRe.MatchString(get("domain")) {
-			return "valid domain required"
-		}
-		if get("root") == "" || strings.Contains(get("root"), "..") {
-			return "safe root path required"
-		}
-	case "databases", "dns":
+	case "dns":
 		if get("name") == "" {
 			return "name required"
 		}
-		if coll == "dns" && (get("type") == "" || get("value") == "") {
+		if get("type") == "" || get("value") == "" {
 			return "dns type and value required"
 		}
 	case "emails":
-		if !strings.Contains(get("address"), "@") {
+		if !panelValidEmail(get("address")) {
 			return "valid email address required"
 		}
 	}
 	return ""
 }
 
-func (a *App) files(w http.ResponseWriter, r *http.Request) {
-	root := filepath.Join(a.dataDir, "www")
-	rel := filepath.Clean("/" + r.URL.Query().Get("path"))
-	full := filepath.Join(root, rel)
-	if !strings.HasPrefix(full, root) {
-		jsonOut(w, 400, map[string]string{"error": "path outside web root"})
+// ---- File manager --------------------------------------------------------
+//
+// Rooted at CE_WWW_DIR or <dataDir>/www. Every path is checked against
+// symlink escape: the resolved (EvalSymlinks) target — or, for paths
+// that do not exist yet, the resolved nearest existing ancestor — must
+// stay inside the resolved root. ".." segments are rejected outright.
+
+const (
+	maxTextBytes   = 512 << 10 // read/write text files
+	maxUploadBytes = 32 << 20
+)
+
+// resolvePath maps a user-supplied relative path to an absolute path
+// inside the web root. It returns the absolute path and the clean
+// slash-separated relative path ("" for the root itself).
+// followFinal=false checks only the parent chain, so a symlink itself
+// can be renamed/deleted without following it outside the root.
+func (a *App) resolvePath(input string, followFinal bool) (string, string, error) {
+	if strings.ContainsRune(input, 0) {
+		return "", "", fmt.Errorf("invalid path")
+	}
+	normalised := strings.ReplaceAll(input, "\\", "/")
+	for _, seg := range strings.Split(normalised, "/") {
+		if seg == ".." {
+			return "", "", fmt.Errorf("path traversal is not allowed")
+		}
+	}
+	rel := strings.TrimPrefix(path.Clean("/"+normalised), "/")
+	if rel == "." {
+		rel = ""
+	}
+	root := a.wwwRoot()
+	if err := os.MkdirAll(root, 0755); err != nil {
+		return "", "", err
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return "", "", err
+	}
+	rootEval, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return "", "", err
+	}
+	inside := func(p string) bool {
+		if p == rootEval {
+			return true
+		}
+		prefix := rootEval
+		if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+			prefix += string(filepath.Separator)
+		}
+		return strings.HasPrefix(p, prefix)
+	}
+	candidate := filepath.Join(rootEval, filepath.FromSlash(rel))
+	if !inside(candidate) {
+		return "", "", fmt.Errorf("path outside web root")
+	}
+	// What must resolve inside the root: the target itself when it
+	// exists and we follow it, otherwise its parent chain.
+	check := candidate
+	if !followFinal || !exists(candidate) {
+		check = filepath.Dir(candidate)
+	}
+	// Walk up to the nearest existing ancestor and resolve symlinks.
+	ancestor := check
+	var rest []string
+	for {
+		if eval, err := filepath.EvalSymlinks(ancestor); err == nil {
+			resolved := eval
+			for i := len(rest) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, rest[i])
+			}
+			if !inside(resolved) {
+				return "", "", fmt.Errorf("path outside web root (symlink escape blocked)")
+			}
+			break
+		}
+		parent := filepath.Dir(ancestor)
+		if parent == ancestor {
+			return "", "", fmt.Errorf("path outside web root")
+		}
+		rest = append(rest, filepath.Base(ancestor))
+		ancestor = parent
+	}
+	return candidate, rel, nil
+}
+
+func exists(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil
+}
+
+func displayPath(rel string) string {
+	if rel == "" {
+		return "/"
+	}
+	return "/" + rel
+}
+
+// filesRoot handles GET (list) and DELETE on /api/files.
+func (a *App) filesRoot(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case "GET":
+		a.listFiles(w, r)
+	case "DELETE":
+		a.deleteFile(w, r)
+	default:
+		errOut(w, 405, "method not allowed")
+	}
+}
+
+func (a *App) listFiles(w http.ResponseWriter, r *http.Request) {
+	full, rel, err := a.resolvePath(r.URL.Query().Get("path"), true)
+	if err != nil {
+		errOut(w, 400, err.Error())
+		return
+	}
+	info, err := os.Stat(full)
+	if err != nil {
+		errOut(w, 404, "folder not found")
+		return
+	}
+	if !info.IsDir() {
+		errOut(w, 400, "not a folder")
 		return
 	}
 	ents, err := os.ReadDir(full)
 	if err != nil {
-		jsonOut(w, 404, map[string]string{"error": "folder not found"})
+		errOut(w, 500, "could not read folder")
 		return
 	}
 	out := []Record{}
 	for _, e := range ents {
-		info, _ := e.Info()
-		sz := int64(0)
-		if info != nil {
-			sz = info.Size()
+		rec := Record{"name": e.Name(), "dir": false, "size": int64(0), "symlink": false}
+		if li, err := e.Info(); err == nil { // Lstat info for DirEntry
+			rec["size"] = li.Size()
+			rec["modified"] = li.ModTime().Format(time.RFC3339)
+			rec["symlink"] = li.Mode()&os.ModeSymlink != 0
+			rec["dir"] = li.IsDir()
 		}
-		out = append(out, Record{"name": e.Name(), "dir": e.IsDir(), "size": sz})
+		if rec["symlink"] == true {
+			// Show as folder only if the link target stays in the root.
+			childRel := e.Name()
+			if rel != "" {
+				childRel = rel + "/" + e.Name()
+			}
+			if target, _, err := a.resolvePath(childRel, true); err == nil {
+				if ti, err := os.Stat(target); err == nil && ti.IsDir() {
+					rec["dir"] = true
+				}
+			}
+		}
+		out = append(out, rec)
 	}
-	sort.Slice(out, func(i, j int) bool { return fmt.Sprint(out[i]["name"]) < fmt.Sprint(out[j]["name"]) })
-	jsonOut(w, 200, map[string]any{"path": rel, "items": out})
+	sort.Slice(out, func(i, j int) bool {
+		di, dj := out[i]["dir"] == true, out[j]["dir"] == true
+		if di != dj {
+			return di
+		}
+		return strings.ToLower(recStr(out[i], "name")) < strings.ToLower(recStr(out[j], "name"))
+	})
+	jsonOut(w, 200, map[string]any{"path": displayPath(rel), "items": out})
 }
+
+func (a *App) readFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		errOut(w, 405, "method not allowed")
+		return
+	}
+	full, rel, err := a.resolvePath(r.URL.Query().Get("path"), true)
+	if err != nil {
+		errOut(w, 400, err.Error())
+		return
+	}
+	info, err := os.Stat(full)
+	if err != nil {
+		errOut(w, 404, "file not found")
+		return
+	}
+	if !info.Mode().IsRegular() {
+		errOut(w, 400, "not a regular file")
+		return
+	}
+	if info.Size() > maxTextBytes {
+		errOut(w, 413, "file is larger than 512KB and cannot be edited here")
+		return
+	}
+	b, err := os.ReadFile(full)
+	if err != nil {
+		errOut(w, 500, "could not read file")
+		return
+	}
+	if bytes.IndexByte(b, 0) >= 0 {
+		errOut(w, 415, "binary file cannot be edited here")
+		return
+	}
+	jsonOut(w, 200, map[string]any{"path": displayPath(rel), "content": string(b)})
+}
+
+func (a *App) writeFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		errOut(w, 405, "method not allowed")
+		return
+	}
+	var in struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	if len(in.Content) > maxTextBytes {
+		errOut(w, 413, "content is larger than 512KB")
+		return
+	}
+	full, rel, err := a.resolvePath(in.Path, true)
+	if err != nil {
+		errOut(w, 400, err.Error())
+		return
+	}
+	if rel == "" {
+		errOut(w, 400, "file path required")
+		return
+	}
+	dir := filepath.Dir(full)
+	if di, err := os.Stat(dir); err != nil || !di.IsDir() {
+		errOut(w, 400, "parent folder does not exist")
+		return
+	}
+	perm := os.FileMode(0644)
+	if info, err := os.Stat(full); err == nil {
+		if info.IsDir() {
+			errOut(w, 400, "path is a folder")
+			return
+		}
+		perm = info.Mode().Perm()
+	}
+	// Atomic write: temp file in the same folder, then rename. This
+	// also replaces a symlink itself instead of writing through it.
+	tmp, err := os.CreateTemp(dir, ".ce-tmp-*")
+	if err != nil {
+		errOut(w, 500, "could not write file")
+		return
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.WriteString(in.Content); err != nil {
+		tmp.Close()
+		errOut(w, 500, "could not write file")
+		return
+	}
+	tmp.Chmod(perm)
+	if err := tmp.Close(); err != nil {
+		errOut(w, 500, "could not write file")
+		return
+	}
+	if err := os.Rename(tmpName, full); err != nil {
+		errOut(w, 500, "could not write file")
+		return
+	}
+	a.auditSave("file_write", displayPath(rel))
+	jsonOut(w, 200, map[string]any{"ok": "saved", "path": displayPath(rel)})
+}
+
+func (a *App) mkdir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		errOut(w, 405, "method not allowed")
+		return
+	}
+	var in struct {
+		Path string `json:"path"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	full, rel, err := a.resolvePath(in.Path, false)
+	if err != nil {
+		errOut(w, 400, err.Error())
+		return
+	}
+	if rel == "" {
+		errOut(w, 400, "folder path required")
+		return
+	}
+	if err := os.Mkdir(full, 0755); err != nil {
+		if os.IsExist(err) {
+			errOut(w, 409, "already exists")
+		} else {
+			errOut(w, 400, "could not create folder (parent folder must exist)")
+		}
+		return
+	}
+	a.auditSave("file_mkdir", displayPath(rel))
+	jsonOut(w, 201, map[string]any{"ok": "created", "path": displayPath(rel)})
+}
+
+func (a *App) renameFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		errOut(w, 405, "method not allowed")
+		return
+	}
+	var in struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	from, fromRel, err := a.resolvePath(in.From, false)
+	if err != nil {
+		errOut(w, 400, err.Error())
+		return
+	}
+	to, toRel, err := a.resolvePath(in.To, false)
+	if err != nil {
+		errOut(w, 400, err.Error())
+		return
+	}
+	if fromRel == "" || toRel == "" {
+		errOut(w, 400, "cannot rename the web root")
+		return
+	}
+	if _, err := os.Lstat(from); err != nil {
+		errOut(w, 404, "source not found")
+		return
+	}
+	if exists(to) {
+		errOut(w, 409, "destination already exists")
+		return
+	}
+	if toRel == fromRel || strings.HasPrefix(toRel, fromRel+"/") {
+		errOut(w, 400, "cannot move a folder into itself")
+		return
+	}
+	if di, err := os.Stat(filepath.Dir(to)); err != nil || !di.IsDir() {
+		errOut(w, 400, "destination folder does not exist")
+		return
+	}
+	if err := os.Rename(from, to); err != nil {
+		errOut(w, 500, "could not rename")
+		return
+	}
+	a.auditSave("file_rename", displayPath(fromRel)+" -> "+displayPath(toRel))
+	jsonOut(w, 200, map[string]any{"ok": "renamed", "path": displayPath(toRel)})
+}
+
+func (a *App) deleteFile(w http.ResponseWriter, r *http.Request) {
+	full, rel, err := a.resolvePath(r.URL.Query().Get("path"), false)
+	if err != nil {
+		errOut(w, 400, err.Error())
+		return
+	}
+	if rel == "" {
+		errOut(w, 400, "cannot delete the web root")
+		return
+	}
+	info, err := os.Lstat(full)
+	if err != nil {
+		errOut(w, 404, "not found")
+		return
+	}
+	recursive := r.URL.Query().Get("recursive") == "1"
+	if info.IsDir() && recursive {
+		err = os.RemoveAll(full)
+	} else {
+		// os.Remove deletes a file, a symlink itself, or an empty folder.
+		err = os.Remove(full)
+	}
+	if err != nil {
+		if info.IsDir() && !recursive {
+			errOut(w, 409, "folder is not empty; use recursive delete to remove it with its contents")
+		} else {
+			errOut(w, 500, "could not delete")
+		}
+		return
+	}
+	a.auditSave("file_delete", displayPath(rel))
+	jsonOut(w, 200, map[string]any{"ok": "deleted", "path": displayPath(rel)})
+}
+
+func (a *App) uploadFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		errOut(w, 405, "method not allowed")
+		return
+	}
+	// 32MB file plus multipart overhead.
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes+(1<<20))
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		errOut(w, 400, "upload failed or file larger than 32MB")
+		return
+	}
+	defer r.MultipartForm.RemoveAll()
+	dir, rel, err := a.resolvePath(r.FormValue("path"), true)
+	if err != nil {
+		errOut(w, 400, err.Error())
+		return
+	}
+	if di, err := os.Stat(dir); err != nil || !di.IsDir() {
+		errOut(w, 400, "destination folder does not exist")
+		return
+	}
+	file, hdr, err := r.FormFile("file")
+	if err != nil {
+		errOut(w, 400, "file field required")
+		return
+	}
+	defer file.Close()
+	// Basename only: strip any directory parts, Unix or Windows style.
+	name := path.Base(strings.ReplaceAll(hdr.Filename, "\\", "/"))
+	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, 0) {
+		errOut(w, 400, "invalid file name")
+		return
+	}
+	dest := filepath.Join(dir, name)
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil {
+		if os.IsExist(err) {
+			errOut(w, 409, "file already exists: "+name)
+		} else {
+			errOut(w, 500, "could not save upload")
+		}
+		return
+	}
+	written, err := io.Copy(out, io.LimitReader(file, maxUploadBytes+1))
+	closeErr := out.Close()
+	if err != nil || closeErr != nil {
+		os.Remove(dest)
+		errOut(w, 500, "could not save upload")
+		return
+	}
+	if written > maxUploadBytes {
+		os.Remove(dest)
+		errOut(w, 413, "file is larger than 32MB")
+		return
+	}
+	destRel := name
+	if rel != "" {
+		destRel = rel + "/" + name
+	}
+	a.auditSave("file_upload", displayPath(destRel))
+	jsonOut(w, 201, map[string]any{
+		"ok": "uploaded", "name": name, "size": written, "path": displayPath(destRel),
+	})
+}
+
+// ---- Settings / routing / main ------------------------------------------
 
 func (a *App) settings(w http.ResponseWriter, r *http.Request) {
 	a.s.mu.Lock()
@@ -454,30 +1531,34 @@ func (a *App) settings(w http.ResponseWriter, r *http.Request) {
 	jsonOut(w, 200, a.s.Settings)
 }
 
-func main() {
-	dataDir := os.Getenv("CE_DATA_DIR")
-	if dataDir == "" {
-		dataDir = "data"
-	}
-	os.MkdirAll(filepath.Join(dataDir, "www"), 0755)
-	os.MkdirAll(filepath.Join(dataDir, "generated"), 0755)
-	a := &App{s: loadStore(dataDir), dataDir: dataDir, agent: NewAgent(dataDir)}
+func (a *App) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/setup", a.setup)
 	mux.HandleFunc("/api/login", a.login)
 	mux.HandleFunc("/api/logout", a.logout)
 	mux.HandleFunc("/api/stats", a.auth(func(w http.ResponseWriter, r *http.Request) { jsonOut(w, 200, SystemStats()) }))
-	mux.HandleFunc("/api/services", a.auth(func(w http.ResponseWriter, r *http.Request) { jsonOut(w, 200, a.agent.Services()) }))
-	mux.HandleFunc("/api/files", a.auth(a.files))
+	mux.HandleFunc("/api/services", a.auth(a.services))
+	mux.HandleFunc("/api/websites", a.auth(a.websites))
+	mux.HandleFunc("/api/websites/ssl", a.auth(a.issueSSL))
+	mux.HandleFunc("/api/databases", a.auth(a.databases))
+	mux.HandleFunc("/api/emails", a.auth(a.crud("emails")))
+	mux.HandleFunc("/api/dns", a.auth(a.crud("dns")))
+	mux.HandleFunc("/api/files", a.auth(a.filesRoot))
+	mux.HandleFunc("/api/files/read", a.auth(a.readFile))
+	mux.HandleFunc("/api/files/write", a.auth(a.writeFile))
+	mux.HandleFunc("/api/files/mkdir", a.auth(a.mkdir))
+	mux.HandleFunc("/api/files/rename", a.auth(a.renameFile))
+	mux.HandleFunc("/api/files/upload", a.auth(a.uploadFile))
 	mux.HandleFunc("/api/settings", a.auth(a.settings))
 	mux.HandleFunc("/api/audit", a.auth(func(w http.ResponseWriter, r *http.Request) {
 		a.s.mu.Lock()
 		defer a.s.mu.Unlock()
-		jsonOut(w, 200, a.s.Audit)
+		audit := a.s.Audit
+		if audit == nil {
+			audit = []Record{}
+		}
+		jsonOut(w, 200, audit)
 	}))
-	for _, c := range collections {
-		mux.HandleFunc("/api/"+c, a.auth(a.crud(c)))
-	}
 	sub, _ := fs.Sub(webFS, "web")
 	files := http.FileServer(http.FS(sub))
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -495,6 +1576,25 @@ func main() {
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		files.ServeHTTP(w, r)
 	}))
+	return gzipHandler(mux)
+}
+
+func main() {
+	// Root agent mode: `ce-panel agent` runs the privileged agent
+	// (agent.go) instead of the web panel.
+	for _, arg := range os.Args[1:] {
+		if arg == "agent" {
+			if err := RunAgent(); err != nil {
+				log.Fatalf("CE Panel agent: %v", err)
+			}
+			return
+		}
+	}
+	dataDir := os.Getenv("CE_DATA_DIR")
+	if dataDir == "" {
+		dataDir = "data"
+	}
+	a := newApp(dataDir)
 	port := os.Getenv("CE_PORT")
 	if port == "" {
 		port = "12321"
@@ -509,6 +1609,17 @@ func main() {
 	if a.s.Admin.User == "" {
 		log.Printf("first-run setup required: open the panel and set the Agent password (12+ characters)")
 	}
-	log.Printf("CE Panel v0.1 by codEEnum listening on %s:%s (data=%s)", bind, port, dataDir)
-	log.Fatal(http.ListenAndServe(bind+":"+port, gzipHandler(mux)))
+	log.Printf("CE Panel %s by codEEnum listening on %s:%s (data=%s, www=%s)", version, bind, port, dataDir, a.wwwRoot())
+	srv := &http.Server{
+		Addr:    bind + ":" + port,
+		Handler: a.handler(),
+		// Slowloris guard on headers; generous read/write for 32MB
+		// uploads and certbot-backed SSL requests on slow links.
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       10 * time.Minute,
+		WriteTimeout:      10 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    1 << 20,
+	}
+	log.Fatal(srv.ListenAndServe())
 }

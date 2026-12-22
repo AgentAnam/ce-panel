@@ -1,0 +1,387 @@
+package main
+
+import (
+	"bytes"
+	"crypto/pbkdf2"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// Tests run against a temp data dir with CE_AGENT_LOCAL unset, so the
+// agent stays in dry-run mode: no nginx/MariaDB/systemd is touched.
+
+type testClient struct {
+	t    *testing.T
+	base string
+	hc   *http.Client
+}
+
+func newTestClient(t *testing.T, base string) *testClient {
+	t.Helper()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &testClient{t: t, base: base, hc: &http.Client{Jar: jar}}
+}
+
+// do sends a JSON request (body may be nil) and returns status + decoded body.
+func (c *testClient) do(method, path string, body any) (int, map[string]any) {
+	c.t.Helper()
+	var rd io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, c.base+path, rd)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	out := map[string]any{}
+	json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func (c *testClient) doList(method, path string) (int, []map[string]any) {
+	c.t.Helper()
+	req, err := http.NewRequest(method, c.base+path, nil)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out []map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func wantStatus(t *testing.T, got, want int, what string, body any) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("%s: status %d, want %d (body %v)", what, got, want, body)
+	}
+}
+
+func TestPanelFlow(t *testing.T) {
+	// Dry-run agent: CE_AGENT_LOCAL must be unset.
+	if v, ok := os.LookupEnv("CE_AGENT_LOCAL"); ok {
+		os.Unsetenv("CE_AGENT_LOCAL")
+		t.Cleanup(func() { os.Setenv("CE_AGENT_LOCAL", v) })
+	}
+	dataDir := t.TempDir()
+	wwwDir := filepath.Join(dataDir, "www")
+	t.Setenv("CE_WWW_DIR", wwwDir)
+	t.Setenv("CE_ADMIN_PASSWORD", "")
+
+	srv := httptest.NewServer(newApp(dataDir).handler())
+	defer srv.Close()
+	anon := newTestClient(t, srv.URL)
+	c := newTestClient(t, srv.URL)
+
+	// Auth required everywhere, including the SSL endpoint.
+	for _, p := range []string{"/api/websites", "/api/databases", "/api/files", "/api/services"} {
+		code, body := anon.do("GET", p, nil)
+		wantStatus(t, code, 401, "anon GET "+p, body)
+	}
+	code, body := anon.do("POST", "/api/websites/ssl", map[string]any{"id": "x", "email": "a@example.com"})
+	wantStatus(t, code, 401, "anon POST ssl", body)
+
+	// First-run setup: Agent username, 12+ password, auto-login.
+	code, body = c.do("GET", "/api/setup", nil)
+	wantStatus(t, code, 200, "setup status", body)
+	if body["setup_required"] != true || body["user"] != "Agent" {
+		t.Fatalf("setup status = %v, want setup_required=true user=Agent", body)
+	}
+	code, body = c.do("POST", "/api/setup", map[string]any{
+		"User": "Agent", "Password": "short", "Confirm": "short"})
+	wantStatus(t, code, 400, "setup short password", body)
+	const adminPw = "correct-horse-battery"
+	code, body = c.do("POST", "/api/setup", map[string]any{
+		"User": "Agent", "Password": adminPw, "Confirm": adminPw})
+	wantStatus(t, code, 201, "setup", body)
+	code, body = c.do("GET", "/api/setup", nil)
+	if body["setup_required"] != false {
+		t.Fatalf("after setup, setup_required = %v", body)
+	}
+	// Login with a fresh client: wrong password rejected, right one works.
+	c2 := newTestClient(t, srv.URL)
+	code, body = c2.do("POST", "/api/login", map[string]any{"User": "Agent", "Password": "wrong-password-1"})
+	wantStatus(t, code, 401, "login wrong password", body)
+	code, body = c2.do("POST", "/api/login", map[string]any{"User": "Agent", "Password": adminPw})
+	wantStatus(t, code, 200, "login", body)
+
+	// Websites: validation, create (dry-run agent), duplicate, SSL, delete.
+	code, body = c.do("POST", "/api/websites", map[string]any{"domain": "not a domain"})
+	wantStatus(t, code, 400, "website invalid domain", body)
+	code, site := c.do("POST", "/api/websites", map[string]any{"domain": "Example.COM"})
+	wantStatus(t, code, 201, "website create", site)
+	if site["domain"] != "example.com" || site["status"] != "active" {
+		t.Fatalf("website record = %v", site)
+	}
+	wantRoot := filepath.Join(wwwDir, "example.com", "public_html")
+	if site["root"] != wantRoot {
+		t.Fatalf("website root = %v, want %v", site["root"], wantRoot)
+	}
+	if _, ok := site["agent_detail"]; !ok {
+		t.Fatalf("website record missing agent_detail: %v", site)
+	}
+	siteID, _ := site["id"].(string)
+	code, body = c.do("POST", "/api/websites", map[string]any{"domain": "example.com"})
+	wantStatus(t, code, 409, "website duplicate", body)
+
+	code, body = c.do("POST", "/api/websites/ssl", map[string]any{"id": siteID, "email": "bad-email"})
+	wantStatus(t, code, 400, "ssl invalid email", body)
+	code, body = c.do("POST", "/api/websites/ssl", map[string]any{"id": "missing", "email": "admin@example.com"})
+	wantStatus(t, code, 404, "ssl unknown website", body)
+	code, body = c.do("POST", "/api/websites/ssl", map[string]any{"id": siteID, "email": "admin@example.com"})
+	wantStatus(t, code, 200, "ssl issue", body)
+	if body["ssl"] != true {
+		t.Fatalf("ssl issue response ssl = %v, want true", body)
+	}
+
+	// Databases: generated password returned once, never stored.
+	code, db := c.do("POST", "/api/databases", map[string]any{"name": "appdb", "user": "appuser"})
+	wantStatus(t, code, 201, "database create", db)
+	genPw, _ := db["db_password"].(string)
+	if genPw == "" {
+		t.Fatalf("database create returned no db_password: %v", db)
+	}
+	if _, ok := db["password"]; ok {
+		t.Fatalf("database record leaks password field: %v", db)
+	}
+	storeBytes, err := os.ReadFile(filepath.Join(dataDir, "store.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(storeBytes), genPw) {
+		t.Fatal("generated database password was stored in store.json")
+	}
+	// A user-supplied password must not be stored either.
+	const suppliedPw = "Supplied-Pass-123!"
+	code, db2 := c.do("POST", "/api/databases", map[string]any{
+		"name": "shopdb", "user": "shopuser", "password": suppliedPw})
+	wantStatus(t, code, 201, "database create with password", db2)
+	storeBytes, _ = os.ReadFile(filepath.Join(dataDir, "store.json"))
+	if strings.Contains(string(storeBytes), suppliedPw) {
+		t.Fatal("supplied database password was stored in store.json")
+	}
+	code, dbs := c.doList("GET", "/api/databases")
+	wantStatus(t, code, 200, "database list", dbs)
+	if len(dbs) != 2 {
+		t.Fatalf("database list len = %d, want 2", len(dbs))
+	}
+	for _, d := range dbs {
+		if _, ok := d["db_password"]; ok {
+			t.Fatalf("database list leaks db_password: %v", d)
+		}
+	}
+	code, body = c.do("POST", "/api/databases", map[string]any{"name": "bad-name!"})
+	wantStatus(t, code, 400, "database invalid name", body)
+	dbID, _ := db["id"].(string)
+	code, body = c.do("DELETE", "/api/databases?id="+url.QueryEscape(dbID), nil)
+	wantStatus(t, code, 200, "database delete", body)
+	code, body = c.do("DELETE", "/api/databases?id="+url.QueryEscape(dbID), nil)
+	wantStatus(t, code, 404, "database delete again", body)
+
+	// Services: list from agent, valid action (dry-run), invalid rejected.
+	code, svcs := c.doList("GET", "/api/services")
+	wantStatus(t, code, 200, "services list", svcs)
+	code, body = c.do("POST", "/api/services", map[string]any{"name": "nginx", "op": "restart"})
+	wantStatus(t, code, 200, "service restart dry-run", body)
+	code, body = c.do("POST", "/api/services", map[string]any{"name": "nginx", "op": "destroy"})
+	wantStatus(t, code, 400, "service invalid op", body)
+	code, body = c.do("POST", "/api/services", map[string]any{"name": "", "op": "restart"})
+	wantStatus(t, code, 400, "service empty name", body)
+	code, body = c.do("POST", "/api/services", map[string]any{"name": "nginx;rm -rf /", "op": "restart"})
+	wantStatus(t, code, 400, "service injection name", body)
+
+	// File manager: mkdir/write/read/list/rename/upload/delete.
+	// The dry-run agent may or may not have created the site folders,
+	// so tolerate "already exists" while building the path.
+	for _, p := range []string{"example.com", "example.com/public_html"} {
+		code, body = c.do("POST", "/api/files/mkdir", map[string]any{"path": p})
+		if code != 201 && code != 409 {
+			t.Fatalf("mkdir %s: status %d (body %v)", p, code, body)
+		}
+	}
+	code, body = c.do("POST", "/api/files/write", map[string]any{
+		"path": "example.com/public_html/hello.txt", "content": "hello codEEnum"})
+	wantStatus(t, code, 200, "file write", body)
+	code, body = c.do("GET", "/api/files/read?path="+url.QueryEscape("example.com/public_html/hello.txt"), nil)
+	wantStatus(t, code, 200, "file read", body)
+	if body["content"] != "hello codEEnum" {
+		t.Fatalf("file content = %v", body["content"])
+	}
+	code, body = c.do("GET", "/api/files?path="+url.QueryEscape("example.com/public_html"), nil)
+	wantStatus(t, code, 200, "file list", body)
+	items, _ := body["items"].([]any)
+	found := false
+	for _, it := range items {
+		if m, ok := it.(map[string]any); ok && m["name"] == "hello.txt" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("hello.txt not in listing %v", body)
+	}
+	code, body = c.do("POST", "/api/files/rename", map[string]any{
+		"from": "example.com/public_html/hello.txt",
+		"to":   "example.com/public_html/index.txt"})
+	wantStatus(t, code, 200, "file rename", body)
+
+	// Upload: directory parts in the filename are stripped (basename only).
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	mw.WriteField("path", "example.com/public_html")
+	fw, err := mw.CreateFormFile("file", "../../evil-upload.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw.Write([]byte("uploaded"))
+	mw.Close()
+	req, err := http.NewRequest("POST", srv.URL+"/api/files/upload", &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upBody := map[string]any{}
+	json.NewDecoder(resp.Body).Decode(&upBody)
+	resp.Body.Close()
+	wantStatus(t, resp.StatusCode, 201, "file upload", upBody)
+	if upBody["name"] != "evil-upload.txt" {
+		t.Fatalf("upload name = %v, want basename only", upBody["name"])
+	}
+	if _, err := os.Stat(filepath.Join(wwwDir, "example.com", "public_html", "evil-upload.txt")); err != nil {
+		t.Fatalf("uploaded file not inside web root: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "evil-upload.txt")); !os.IsNotExist(err) {
+		t.Fatal("upload escaped the web root")
+	}
+
+	// Traversal is blocked for read and write.
+	code, body = c.do("GET", "/api/files/read?path="+url.QueryEscape("../store.json"), nil)
+	wantStatus(t, code, 400, "file read traversal", body)
+	code, body = c.do("POST", "/api/files/write", map[string]any{
+		"path": "../../evil.txt", "content": "x"})
+	wantStatus(t, code, 400, "file write traversal", body)
+	if _, err := os.Stat(filepath.Join(dataDir, "evil.txt")); !os.IsNotExist(err) {
+		t.Fatal("traversal write escaped the web root")
+	}
+	// Symlink escape is blocked.
+	link := filepath.Join(wwwDir, "escape-link")
+	if err := os.Symlink(dataDir, link); err == nil {
+		code, body = c.do("GET", "/api/files/read?path="+url.QueryEscape("escape-link/store.json"), nil)
+		wantStatus(t, code, 400, "file read symlink escape", body)
+		code, body = c.do("GET", "/api/files?path="+url.QueryEscape("escape-link"), nil)
+		wantStatus(t, code, 400, "file list symlink escape", body)
+		// But the symlink itself can be deleted.
+		code, body = c.do("DELETE", "/api/files?path=escape-link", nil)
+		wantStatus(t, code, 200, "delete symlink itself", body)
+	}
+	// Root cannot be deleted; non-empty folder needs recursive=1.
+	code, body = c.do("DELETE", "/api/files?path=", nil)
+	wantStatus(t, code, 400, "delete web root", body)
+	code, body = c.do("DELETE", "/api/files?path="+url.QueryEscape("example.com/public_html"), nil)
+	wantStatus(t, code, 409, "delete non-empty folder", body)
+	code, body = c.do("DELETE", "/api/files?path="+url.QueryEscape("example.com/public_html/index.txt"), nil)
+	wantStatus(t, code, 200, "delete file", body)
+	code, body = c.do("DELETE", "/api/files?path="+url.QueryEscape("example.com")+"&recursive=1", nil)
+	wantStatus(t, code, 200, "recursive delete folder", body)
+
+	// Website delete goes through the agent, then the record is gone.
+	code, body = c.do("DELETE", "/api/websites?id="+url.QueryEscape(siteID), nil)
+	wantStatus(t, code, 200, "website delete", body)
+	code, sites := c.doList("GET", "/api/websites")
+	wantStatus(t, code, 200, "website list after delete", sites)
+	if len(sites) != 0 {
+		t.Fatalf("websites after delete = %v, want empty", sites)
+	}
+	code, body = c.do("DELETE", "/api/websites?id="+url.QueryEscape(siteID), nil)
+	wantStatus(t, code, 404, "website delete again", body)
+}
+
+func TestPasswordHashingPBKDF2AndLegacy(t *testing.T) {
+	salt, stored := hashPw("correct-password-1")
+	if !strings.HasPrefix(stored, "pbkdf2-sha256$600000$") {
+		t.Fatalf("stored hash not versioned PBKDF2: %q", stored)
+	}
+	if ok, rehash := verifyPw(stored, salt, "correct-password-1"); !ok || rehash {
+		t.Fatalf("pbkdf2 verify ok=%v rehash=%v, want true/false", ok, rehash)
+	}
+	if ok, _ := verifyPw(stored, salt, "wrong-password-1"); ok {
+		t.Fatal("pbkdf2 verify accepted wrong password")
+	}
+	// A hash stored at the old 210000 iterations must still verify and
+	// be flagged for transparent rehash up to 600000 on login.
+	oldSalt := []byte("0123456789abcdef")
+	oldKey, err := pbkdf2.Key(sha256.New, "correct-password-1", oldSalt, 210000, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStored := fmt.Sprintf("pbkdf2-sha256$210000$%s$%s",
+		hex.EncodeToString(oldSalt), hex.EncodeToString(oldKey))
+	if ok, rehash := verifyPw(oldStored, "", "correct-password-1"); !ok || !rehash {
+		t.Fatalf("210k verify ok=%v rehash=%v, want true/true", ok, rehash)
+	}
+	if ok, _ := verifyPw(oldStored, "", "wrong-password-1"); ok {
+		t.Fatal("210k verify accepted wrong password")
+	}
+	// Legacy sha256(salt:pw) must still verify, flagged for rehash.
+	legacySalt := "0123456789abcdef0123456789abcdef"
+	legacy := legacyHashPw(legacySalt, "correct-password-1")
+	if ok, rehash := verifyPw(legacy, legacySalt, "correct-password-1"); !ok || !rehash {
+		t.Fatalf("legacy verify ok=%v rehash=%v, want true/true", ok, rehash)
+	}
+	if ok, _ := verifyPw(legacy, legacySalt, "wrong-password-1"); ok {
+		t.Fatal("legacy verify accepted wrong password")
+	}
+	// Malformed stored hashes never verify.
+	for _, bad := range []string{"pbkdf2-sha256$abc$x$y", "pbkdf2-sha256$99999999$00$00", ""} {
+		if ok, _ := verifyPw(bad, legacySalt, "correct-password-1"); ok {
+			t.Fatalf("malformed hash %q verified", bad)
+		}
+	}
+}
+
+func TestLoginThrottle(t *testing.T) {
+	a := &App{}
+	key := "203.0.113.7|agent"
+	for i := 0; i < loginMaxFails; i++ {
+		if a.loginLocked(key) != 0 {
+			t.Fatalf("locked early after %d failures", i)
+		}
+		a.loginFailed(key)
+	}
+	if a.loginLocked(key) <= 0 {
+		t.Fatal("not locked after max failures")
+	}
+	a.loginSucceeded(key)
+	if a.loginLocked(key) != 0 {
+		t.Fatal("success did not clear lockout")
+	}
+}

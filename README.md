@@ -1,53 +1,231 @@
-# CE Panel v0.1 (MVP)
+# CE Panel v1.1
 
 Modern hosting control panel by **codEEnum**. Own code, AGPL-3.0.
-Built for hard limits: **1 CPU, panel ≤150MB RAM, whole server 1GB**.
+Single Go binary, zero dependencies, built for hard limits:
+**1 CPU, panel ≤150MB RAM, whole server 1GB maximum — panel, web, database, mail and DNS together, never exceed**.
 
 ![CE Panel](web/logo.webp)
 
-## Run locally
+## Features (v1.1)
+
+- **Websites, real**: creating a site writes an Nginx vhost and a per-site
+  PHP-FPM pool (`pm = ondemand`, so idle sites use no worker RAM), validates
+  with `nginx -t`, reloads Nginx, and rolls back to the previous config if
+  validation fails.
+- **Databases, real**: MariaDB database + user creation/removal via the agent.
+- **Let's Encrypt, real**: certificates via certbot; `certbot.timer` handles
+  renewal. DNS must point at the server and port 80 must be reachable
+  (HTTP-01 challenge) before requesting a certificate.
+- **File manager**: browse/edit under `/var/www` (`CE_WWW_DIR`), path
+  traversal blocked.
+- **Services**: status and start/stop/restart of Nginx, PHP-FPM, MariaDB and
+  friends, through the agent.
+- **Dashboard**: CPU / RAM / disk / load / uptime / panel RSS.
+- **Email accounts and DNS records**: records only (CRUD) in the panel
+  today. There is no mail server or authoritative DNS server yet — do not
+  point MX/NS records at CE Panel expecting it to answer. Planned basic
+  phase: Cloudflare API DNS mode first (zero extra RAM; own authoritative
+  DNS later as an option) and light mail with IMAP + POP3, webmail later,
+  light antispam, no ClamAV in the 1GB profile, sending via a relay
+  (provider/cost chosen by the operator before install).
+- **First-run setup + login**: no default password. Username is `Agent`;
+  you set a 12+ character password in the setup screen on the server
+  (`GET/POST /api/setup`, 409 once `Agent` exists). Passwords are hashed
+  with PBKDF2-HMAC-SHA256, 600,000 iterations, per-password salt,
+  constant-time compare; older hashes are transparently rehashed on
+  login. Login throttling locks an IP+username for 5 minutes after
+  5 failures in 15 minutes (HTTP 429). HttpOnly, SameSite=Strict session
+  cookie, audit log.
+- **Settings**: panel name/port. Audit log page.
+
+## Architecture
+
+One binary, two processes, split by privilege:
+
+```
+browser ──HTTP──> panel  (cepanel user, CE_BIND:12321, MemoryMax 150M)
+                     │  typed actions only, JSON over Unix socket
+                     ▼
+                  agent  (root, /run/ce-panel/agent.sock, MemoryMax 64M)
+                     │
+                     ▼
+        Nginx · PHP-FPM pools · MariaDB · certbot · systemctl
+```
+
+- `ce-panel` — the panel. Unprivileged (`cepanel` system user,
+  `ProtectSystem=strict`, `NoNewPrivileges=true`), JSON store in
+  `CE_DATA_DIR/store.json` (0600). It never runs shell commands.
+- `ce-panel agent` — the root agent. Listens on the Unix socket
+  `CE_AGENT_SOCKET` (default `/run/ce-panel/agent.sock`), performs the
+  privileged work: vhost/pool files, `nginx -t` + reload, MariaDB
+  database/user, certbot, service control.
+- `/var/www` (`CE_WWW_DIR`) is `cepanel:www-data`, mode `2775`: the file
+  manager writes, Nginx/PHP read.
+
+## Security model
+
+- **Typed actions, no shell**: the panel sends the agent structured,
+  allow-listed operations (create website, create database, issue
+  certificate, restart service, …) with validated fields. There is no
+  "run this command" action and no shell string is ever built from user
+  input; the agent invokes fixed binaries with fixed argument shapes.
+- **Socket is the trust boundary**: `/run/ce-panel` is `root:cepanel` 0750
+  and the socket file is `root:cepanel` 0660 (the agent unit runs
+  `User=root` with `Group=cepanel`, which is what gives the socket that
+  group). Only the panel user can connect; other local users cannot.
+- **Config changes are validated and reversible**: new Nginx config is
+  checked with `nginx -t` before reload; on failure the previous config is
+  restored and Nginx keeps serving the old one.
+- **Panel stays unprivileged**: a panel compromise does not give root; it
+  gives only the typed actions the agent exposes.
+- **Plain HTTP login — bind carefully**: `CE_BIND` defaults to `127.0.0.1`.
+  Reach the panel through an SSH tunnel or bind a Tailscale/private IP.
+  Do not open port 12321 to the internet; the installer warns on
+  `CE_BIND=0.0.0.0`. There is no built-in TLS for the panel yet.
+- **Timeouts**: HTTP server read/write/idle timeouts and per-command agent
+  exec timeouts, so a hung stack command cannot wedge the panel/agent.
+- **No default password, none in chat/env**: set the `Agent` password in
+  first-run setup on the server. The optional `CE_ADMIN_PASSWORD` install
+  path is wiped from disk by the installer after first run; only the hash
+  is stored. Updates back up `store.json` first and restore it if the
+  admin would be lost.
+
+## Install (Ubuntu 22.04/24.04/26.04 VPS)
+
+Build, then run the installer as root on the target server:
+
+```bash
+go build -o ce-panel .
+
+# Panel + agent only (fast; use this for panel updates):
+sudo ./install.sh
+
+# Panel + agent + hosting stack (Nginx, PHP-FPM, php-mysql, MariaDB, certbot):
+CE_INSTALL_STACK=1 sudo -E ./install.sh
+
+# Optional: bind a Tailscale/private IP instead of localhost:
+CE_BIND=100.x.x.x sudo -E ./install.sh
+```
+
+Then tunnel in and open the panel:
+
+```bash
+ssh -L 12321:127.0.0.1:12321 user@host
+# open http://localhost:12321 — first run: set the Agent password (12+)
+```
+
+What the installer does:
+
+- Creates the `cepanel` group/user, `/opt/ce-panel/data` (0700, owned by
+  `cepanel`), `/var/www` (`cepanel:www-data` 2775, default index page if
+  empty), and two systemd units: `ce-panel.service`
+  (`MemoryMax=150M`, `CPUQuota=100%`, after/wants the agent) and
+  `ce-panel-agent.service` (`User=root`, `Group=cepanel`,
+  `MemoryMax=64M`, `CPUQuota=100%`, `RuntimeDirectory=ce-panel` 0750,
+  `PrivateTmp=true`; `NoNewPrivileges=false`/`ProtectSystem=false` because
+  the agent must run `systemctl` and write stack config).
+- With `CE_INSTALL_STACK=1`: `apt-get install --no-install-recommends
+  nginx php-fpm php-mysql mariadb-server certbot` (non-interactive).
+  Default is off so panel-only updates stay fast; the installer prints the
+  hint when the stack is missing.
+- Low-memory tuning whenever the stack is present (guarded, idempotent,
+  originals backed up once as `*.ce-panel.bak`, services restarted only
+  when their config actually changed):
+  - Nginx: `worker_processes 1;`, `worker_connections 256;`
+  - MariaDB: `/etc/mysql/mariadb.conf.d/99-ce-panel.cnf` with
+    `innodb_buffer_pool_size = 128M`, `max_connections = 30`,
+    `performance_schema = OFF`
+  - PHP-FPM: no global `pm` tuning — per-site `ondemand` pools are the
+    tuning; idle sites hold no workers.
+  - Enables/starts Nginx, the detected `php*-fpm` unit and MariaDB, and
+    enables `certbot.timer` for renewal when present.
+- Update safety: existing `store.json` is backed up before anything
+  changes, the env password (if given) is wiped after first run, and if an
+  update ever lost the existing `Agent` admin the backup is restored and
+  the installer fails loudly instead of resetting setup.
+- Prints the panel URL/bind, agent socket, stack status and next steps.
+
+## 1GB RAM budget
+
+Caps are enforced by systemd where shown; stack figures are the tuned
+targets/typical use on a small site, not guarantees under load.
+
+| Component | Budget | Notes |
+| --- | ---: | --- |
+| OS + systemd + SSH | ~250MB | Ubuntu base |
+| CE Panel | ≤150MB cap | typical RSS ~7–11MB |
+| CE Panel agent | ≤64MB cap | idle most of the time |
+| Nginx | ~40MB | 1 worker, 256 connections |
+| PHP-FPM | ~150MB | ondemand pools; idle sites = 0 workers |
+| MariaDB | ~300MB | 128M buffer pool, 30 connections, no performance schema |
+| Headroom / page cache | ~70MB | |
+| **Total** | **~1024MB** | 1 CPU shared by all of the above |
+
+## Environment variables
+
+| Variable | Default | Used by |
+| --- | --- | --- |
+| `CE_BIND` | `127.0.0.1` | panel bind address (installer + panel) |
+| `CE_PORT` | `12321` | panel port |
+| `CE_DATA_DIR` | `data` (`/opt/ce-panel/data` installed) | panel store |
+| `CE_ADMIN_PASSWORD` | unset | optional first-run password, 12+ chars; installer wipes it from disk after first run. Prefer first-run setup. |
+| `CE_AGENT_SOCKET` | `/run/ce-panel/agent.sock` | panel ↔ agent Unix socket |
+| `CE_WWW_DIR` | `/var/www` | web root for sites + file manager |
+| `CE_INSTALL_STACK` | `0` | installer only: `1` installs Nginx/PHP-FPM/MariaDB/certbot |
+
+## Run locally (development)
+
 ```bash
 export PATH=$HOME/workspace/tools/go/bin:$PATH   # if Go is not installed system-wide
 go build -o ce-panel .
-./ce-panel
-# open http://localhost:12321 — first run shows setup: set Agent password (username Agent) (12+) on the server, then login
+./ce-panel            # panel on http://localhost:12321
+./ce-panel agent      # root agent (needs root + the stack for real actions)
 ```
-Env: `CE_BIND` (default `127.0.0.1`, localhost only), `CE_PORT` (default 12321),
-`CE_DATA_DIR` (default `data`), `CE_ADMIN_PASSWORD` (optional, first run only,
-12+ characters; without it first-run setup in the UI sets the password directly
-on the server — no default password either way).
 
-## What works in v0.1
-- First-run setup (`GET/POST /api/setup`, 409 once Agent exists) + login:
-  salted SHA-256 hash, HttpOnly session cookie, audit log
-  (TODO: bcrypt/argon2 + 2FA before public release)
-- Dashboard: CPU / RAM / disk / load / uptime / panel RSS
-- Websites, Databases, Email Accounts, DNS Records: CRUD records
-  (Email/DNS are basic-phase records; real mail/DNS services are v1)
-- File manager: safe list under `data/www`, path traversal blocked
-- Services status list (nginx, php-fpm, mariadb, postfix, …)
-- Settings: panel name/port. Audit log page.
-- Agent stub: typed ops only, no shell strings; website create writes a
-  **dry-run** Nginx vhost to `data/generated/<domain>.conf` (not applied).
-  Rollback = delete the file. TODO v1: root agent over Unix socket,
-  `nginx -t` validation, apply + rollback, PHP-FPM pools, MariaDB, SSL.
+Without the agent/stack, the dashboard, records and settings still work;
+website/database/SSL/service actions need the agent running against a real
+Nginx/PHP-FPM/MariaDB/certbot install.
 
-## Storage
-JSON file store (`data/store.json`, 0600) for MVP — zero dependencies,
-offline-friendly. TODO: migrate to SQLite (pure-Go driver) in v1.
+## API
 
-## Install on Ubuntu VPS (later, with Anam approval)
-```bash
-go build -o ce-panel . && sudo ./install.sh
-# optional: CE_BIND=100.x.x.x sudo -E ./install.sh  (Tailscale IP; default 127.0.0.1)
-# optional env password instead of setup screen: CE_ADMIN_PASSWORD='...' sudo -E ./install.sh
-```
-Creates `cepanel` system user + systemd unit with `MemoryMax=150M`,
-`CPUQuota=100%`, bound to `CE_BIND:12321` (default `127.0.0.1`). The env
-password, if given, is wiped from disk after first run. Reach it through an SSH tunnel
-(`ssh -L 12321:127.0.0.1:12321 user@host`); do not open 12321 publicly — v0.1
-login is plain HTTP. Not deployed anywhere yet.
+All `/api/*` routes except setup/login require the session cookie.
+
+| Route | Methods | Purpose |
+| --- | --- | --- |
+| `/api/setup` | GET, POST | first-run `Agent` password setup (409 once set) |
+| `/api/login` | POST | login |
+| `/api/logout` | POST | logout |
+| `/api/stats` | GET | CPU / RAM / disk / load / uptime / panel RSS |
+| `/api/websites` | GET, POST, DELETE | sites; create/delete drives Nginx vhost + PHP-FPM pool via the agent |
+| `/api/websites/ssl` | POST | issue Let's Encrypt certificate for a site via the agent |
+| `/api/files/read`, `/api/files/write`, `/api/files/mkdir`, `/api/files/rename`, `/api/files/upload` | GET/POST | file manager edit/create/rename/upload under `CE_WWW_DIR` |
+| `/api/databases` | GET, POST, DELETE | MariaDB databases/users via the agent |
+| `/api/emails` | GET, POST, DELETE | email account records (basic phase) |
+| `/api/dns` | GET, POST, DELETE | DNS records (basic phase) |
+| `/api/files` | GET, POST | file manager under `CE_WWW_DIR` |
+| `/api/services` | GET, POST | service status; start/stop/restart via the agent |
+| `/api/settings` | GET, POST | panel name/port |
+| `/api/audit` | GET | audit log |
+
+## Limits and untested notes
+
+- Not yet tested end-to-end on a fresh 1GB VPS; test the stack install,
+  first site, database and certificate on a throwaway server before
+  trusting it with production sites.
+- Email/DNS are records only today (no mail/DNS server); Cloudflare DNS
+  mode and light IMAP+POP3 relay mail are planned basic-phase work.
+  Panel has no built-in
+  TLS — tunnel or private bind only.
+- Password hashing is PBKDF2-HMAC-SHA256 at 600,000 iterations with login
+  throttling. CSRF tokens and 2FA are still TODO before any wider than
+  private/Tailscale exposure. Single admin (`Agent`), no multi-user yet.
+- JSON file store (zero dependencies, offline-friendly); SQLite migration
+  is a later step if record counts grow.
+- PHP version is whatever the distro `php-fpm` package provides; one
+  version per server. MariaDB tuning assumes small sites — raise
+  `innodb_buffer_pool_size`/`max_connections` in `99-ce-panel.cnf` if the
+  server grows beyond 1GB.
 
 ## Licence
-AGPL-3.0 — see `LICENSE` (full text to be added before public release).
-GitHub: public from day 1 (repo prepared locally; push pending Anam account).
+
+AGPL-3.0 — see `LICENSE`. Copyright (C) 2026 **codEEnum** / Anam Haq — see `NOTICE`.

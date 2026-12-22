@@ -6,6 +6,7 @@
 
 # Runtime data / secrets
 /data/
+*.sock
 store.json
 store.json.bak*
 *.bak

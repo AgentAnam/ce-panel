@@ -1,7 +1,8 @@
 const $=s=>document.querySelector(s);
 const pages={dashboard:'Dashboard',websites:'Websites',databases:'Databases',emails:'Email Accounts',dns:'DNS Records',files:'File Manager',services:'Services',settings:'Settings',audit:'Audit Log'};
-const fields={websites:['domain','root','php_version'],databases:['name','user'],emails:['address','quota_mb'],dns:['name','type','value','ttl']};
-async function api(p,m='GET',b){const r=await fetch(p,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||r.status);return d}
+const fields={emails:['address','quota_mb'],dns:['name','type','value','ttl']};
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+async function api(p,m='GET',b){const r=await fetch(p,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}
 function togglePw(show){['#p','#sp1','#sp2'].forEach(s=>{const el=$(s);if(el)el.type=show?'text':'password'})}
 async function login(){$('#err').textContent='';try{await api('/api/login','POST',{User:$('#u').value.trim(),Password:$('#p').value});$('#p').value='';show()}catch(e){$('#err').textContent=e.message==='invalid credentials'?'Wrong username or password. Clear the password box and type it manually, or use Show password to check.':e.message}}
 async function setup(){const p1=$('#sp1').value,p2=$('#sp2').value;
@@ -14,6 +15,8 @@ async function checkSetup(){try{const s=await api('/api/setup');
 async function logout(){await api('/api/logout','POST');location.reload()}
 function show(){const sl=$('.slogo');if(sl&&!sl.src)sl.src=$('.logo').src;$('#login').classList.add('hidden');$('#app').classList.remove('hidden');
  $('#nav').innerHTML=Object.entries(pages).map(([k,v])=>`<button data-k="${k}" onclick="go('${k}')">${v}</button>`).join('');go('dashboard')}
+function bind(sel,fn){document.querySelectorAll(sel).forEach(el=>el.addEventListener('click',()=>fn(el)))}
+
 async function go(k){$('#title').textContent=pages[k];document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.k==k));
  const v=$('#view');
  try{
@@ -21,25 +24,149 @@ async function go(k){$('#title').textContent=pages[k];document.querySelectorAll(
    [['CPUs',s.cpus],['RAM total MB',s.memtotal_mb],['RAM free MB',s.memavailable_mb],['Panel RSS MB',s.panel_rss_mb],
     ['Disk total GB',s.disk_total_gb],['Disk free GB',s.disk_free_gb],['Load',s.loadavg],['Uptime h',Math.round(s.system_uptime_sec/3600)]]
    .map(x=>`<div class="tile"><div class="muted">${x[0]}</div><b>${x[1]??'-'}</b></div>`).join('')+'</div>'}
+  else if(k=='websites')await viewWebsites(v);
+  else if(k=='databases')await viewDatabases(v);
+  else if(k=='files')await viewFiles(v);
+  else if(k=='services')await viewServices(v);
   else if(fields[k]){const items=await api('/api/'+k);
    v.innerHTML=`<div class="panel"><div class="form">${fields[k].map(f=>`<input id="f_${f}" placeholder="${f}">`).join('')}
    <button onclick="add('${k}')">Add</button></div><table><tr>${fields[k].map(f=>`<th>${f}</th>`).join('')}<th>Status</th><th></th></tr>
-   ${items.map(i=>`<tr>${fields[k].map(f=>`<td>${i[f]??''}</td>`).join('')}<td>${i.status}</td>
-   <td><button onclick="del('${k}','${i.id}')">Delete</button></td></tr>`).join('')}</table></div>`}
-  else if(k=='files'){const d=await api('/api/files?path='+encodeURIComponent(window._fp||''));
-   v.innerHTML=`<div class="panel"><p>Path: ${d.path} <button onclick="window._fp='';go('files')">Root</button></p><table>`+
-   d.items.map(i=>`<tr><td>${i.dir?'📁':'📄'} ${i.name}</td><td>${i.size}</td>
-   <td>${i.dir?`<button onclick="window._fp='${d.path}/${i.name}';go('files')">Open</button>`:''}</td></tr>`).join('')+'</table></div>'}
-  else if(k=='services'){const s=await api('/api/services');
-   v.innerHTML='<div class="panel"><table>'+s.map(x=>`<tr><td>${x.name}</td><td>${x.status}</td></tr>`).join('')+'</table></div>'}
+   ${items.map(i=>`<tr>${fields[k].map(f=>`<td>${esc(i[f])}</td>`).join('')}<td>${esc(i.status)}</td>
+   <td><button class="small danger" data-del="${esc(i.id)}">Delete</button></td></tr>`).join('')}</table></div>`;
+   bind('[data-del]',el=>del(k,el.dataset.del))}
   else if(k=='settings'){const s=await api('/api/settings');
-   v.innerHTML=`<div class="panel"><input id="sn" value="${s.panel_name}"><input id="sp" value="${s.panel_port}">
+   v.innerHTML=`<div class="panel"><input id="sn" value="${esc(s.panel_name)}"><input id="sp" value="${esc(s.panel_port)}">
    <button onclick="saveSettings()">Save</button><p class="muted">Port change applies on restart.</p></div>`}
   else if(k=='audit'){const s=await api('/api/audit');
-   v.innerHTML='<div class="panel"><table>'+s.map(x=>`<tr><td>${x.time}</td><td>${x.action}</td><td>${x.detail}</td></tr>`).join('')+'</table></div>'}
- }catch(e){v.innerHTML='<p class="err">'+e.message+'</p>'}}
+   v.innerHTML='<div class="panel"><table>'+s.map(x=>`<tr><td>${esc(x.time)}</td><td>${esc(x.action)}</td><td>${esc(x.detail)}</td></tr>`).join('')+'</table></div>'}
+ }catch(e){v.innerHTML='<p class="err">'+esc(e.message)+'</p>'}}
 async function add(k){const b={};fields[k].forEach(f=>b[f]=$('#f_'+f).value);
  try{await api('/api/'+k,'POST',b);go(k)}catch(e){alert(e.message)}}
-async function del(k,id){await api('/api/'+k+'?id='+id,'DELETE');go(k)}
+async function del(k,id){if(!confirm('Delete this item?'))return;
+ try{await api('/api/'+k+'?id='+encodeURIComponent(id),'DELETE');go(k)}catch(e){alert(e.message)}}
 async function saveSettings(){await api('/api/settings','POST',{panel_name:$('#sn').value,panel_port:+$('#sp').value});alert('Saved')}
+
+/* Websites */
+async function viewWebsites(v){const items=await api('/api/websites');window._sites=items;
+ v.innerHTML=`<div class="panel"><div class="form">
+  <input id="w_domain" placeholder="Domain, e.g. example.com">
+  <input id="w_email" type="email" placeholder="SSL email (optional)">
+  <button id="w_create">Create website</button></div>
+  <p class="muted">Document root is created automatically. Give an SSL email to issue a certificate at creation, or use the SSL button later.</p>
+  <table><tr><th>Domain</th><th>Root</th><th>SSL</th><th>Status</th><th></th></tr>
+  ${items.map((i,n)=>`<tr><td>${esc(i.domain)}</td><td class="wrap">${esc(i.root)}</td>
+   <td>${i.ssl?'Yes':'No'}</td><td>${esc(i.status)}${i.agent_detail?`<div class="muted wrap">${esc(i.agent_detail)}</div>`:''}</td>
+   <td class="actions"><button class="small" data-ssl="${n}">SSL</button>
+   <button class="small danger" data-wdel="${n}">Delete</button></td></tr>`).join('')}
+  </table></div>`;
+ $('#w_create').addEventListener('click',async e=>{e.target.disabled=true;
+  try{const r=await api('/api/websites','POST',{domain:$('#w_domain').value.trim(),email:$('#w_email').value.trim()});
+   alert('Website created: '+r.domain+(r.agent_detail?'\n'+r.agent_detail:''));go('websites')}
+  catch(err){alert(err.message);e.target.disabled=false}});
+ bind('[data-ssl]',async el=>{const i=window._sites[+el.dataset.ssl];
+  const email=prompt('SSL email for '+i.domain,i.email||'');if(email===null)return;
+  el.disabled=true;
+  try{const r=await api('/api/websites/ssl','POST',{id:i.id,email:email.trim()});
+   alert('SSL issued for '+r.domain+(r.agent_detail?'\n'+r.agent_detail:''));go('websites')}
+  catch(err){alert(err.message);el.disabled=false}});
+ bind('[data-wdel]',async el=>{const i=window._sites[+el.dataset.wdel];
+  if(!confirm('Delete website '+i.domain+'? Its files are kept on disk.'))return;
+  try{await api('/api/websites?id='+encodeURIComponent(i.id),'DELETE');go('websites')}
+  catch(err){alert(err.message)}})}
+
+/* Databases */
+async function viewDatabases(v){const items=await api('/api/databases');
+ const pw=window._dbPw;window._dbPw=null;
+ v.innerHTML=`<div class="panel"><div class="form">
+  <input id="d_name" placeholder="Database name">
+  <input id="d_user" placeholder="Database user">
+  <input id="d_pw" type="password" autocomplete="new-password" placeholder="Password (optional, blank = generate)">
+  <button id="d_create">Create database</button></div>
+  ${pw?`<div class="pwbox"><b>Database password (shown once, save it now):</b>
+   <code>${esc(pw)}</code><button class="small" onclick="this.parentElement.remove()">Dismiss</button></div>`:''}
+  <table><tr><th>Name</th><th>User</th><th>Status</th><th></th></tr>
+  ${items.map(i=>`<tr><td>${esc(i.name)}</td><td>${esc(i.user)}</td><td>${esc(i.status)}</td>
+   <td><button class="small danger" data-ddel="${esc(i.id)}" data-name="${esc(i.name)}">Delete</button></td></tr>`).join('')}
+  </table></div>`;
+ $('#d_create').addEventListener('click',async e=>{e.target.disabled=true;
+  try{const r=await api('/api/databases','POST',{name:$('#d_name').value.trim(),
+    user:$('#d_user').value.trim(),password:$('#d_pw').value});
+   window._dbPw=r.db_password||'';go('databases')}
+  catch(err){alert(err.message);e.target.disabled=false}});
+ bind('[data-ddel]',async el=>{if(!confirm('Delete database '+el.dataset.name+' and its user? This cannot be undone.'))return;
+  try{await api('/api/databases?id='+encodeURIComponent(el.dataset.ddel),'DELETE');go('databases')}
+  catch(err){alert(err.message)}})}
+
+/* Services */
+async function viewServices(v){const s=await api('/api/services');window._svcs=s;
+ v.innerHTML='<div class="panel"><table><tr><th>Service</th><th>Status</th><th></th></tr>'+
+  s.map((x,n)=>`<tr><td>${esc(x.name)}</td><td>${esc(x.status)}</td>
+   <td class="actions"><button class="small" data-op="restart" data-n="${n}">Restart</button>
+   <button class="small" data-op="reload" data-n="${n}">Reload</button></td></tr>`).join('')+
+  '</table></div>';
+ bind('[data-op]',async el=>{const name=window._svcs[+el.dataset.n].name,op=el.dataset.op;
+  if(!confirm(op+' '+name+'?'))return;el.disabled=true;
+  try{const r=await api('/api/services','POST',{name,op});
+   alert(name+' '+op+' done'+(r.detail?': '+r.detail:''));go('services')}
+  catch(err){alert(err.message);el.disabled=false}})}
+
+/* File manager */
+function joinPath(base,name){return base?base.replace(/\/$/,'')+'/'+name:name}
+async function viewFiles(v){const cur=(window._fp||'').replace(/^\//,'');
+ const d=await api('/api/files?path='+encodeURIComponent(cur));window._files=d.items;window._fp=cur;
+ const parent=cur.includes('/')?cur.slice(0,cur.lastIndexOf('/')):'';
+ v.innerHTML=`<div class="panel">
+  <div class="toolbar"><b class="wrap">${esc(d.path)}</b>
+   ${cur?`<button class="small" id="f_up">Up</button>`:''}
+   <button class="small" id="f_root">Root</button>
+   <button class="small" id="f_mkdir">New folder</button>
+   <button class="small" id="f_newfile">New file</button>
+   <label class="upload">Upload<input id="f_upload" type="file" class="hidden"></label>
+  </div><div id="editor"></div>
+  <table><tr><th>Name</th><th>Size</th><th>Modified</th><th></th></tr>
+  ${d.items.map((i,n)=>`<tr><td class="wrap">${i.dir?'[folder]':'[file]'} ${esc(i.name)}${i.symlink?' (link)':''}</td>
+   <td>${i.dir?'':esc(i.size)}</td><td>${esc((i.modified||'').replace('T',' ').slice(0,19))}</td>
+   <td class="actions">${i.dir?`<button class="small" data-open="${n}">Open</button>`
+     :`<button class="small" data-edit="${n}">Edit</button>`}
+   <button class="small" data-rename="${n}">Rename</button>
+   <button class="small danger" data-fdel="${n}">Delete</button></td></tr>`).join('')}
+  </table></div>`;
+ const up=$('#f_up');if(up)up.addEventListener('click',()=>{window._fp=parent;go('files')});
+ $('#f_root').addEventListener('click',()=>{window._fp='';go('files')});
+ $('#f_mkdir').addEventListener('click',async()=>{const name=prompt('New folder name');if(!name)return;
+  try{await api('/api/files/mkdir','POST',{path:joinPath(cur,name.trim())});go('files')}catch(e){alert(e.message)}});
+ $('#f_newfile').addEventListener('click',async()=>{const name=prompt('New file name');if(!name)return;
+  const p=joinPath(cur,name.trim());
+  try{await api('/api/files/write','POST',{path:p,content:''});await go('files');editFile(p)}catch(e){alert(e.message)}});
+ $('#f_upload').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;
+  const fd=new FormData();fd.append('path',cur);fd.append('file',f);
+  try{const r=await fetch('/api/files/upload',{method:'POST',body:fd});
+   const out=await r.json().catch(()=>({}));if(!r.ok)throw new Error(out.error||('HTTP '+r.status));
+   go('files')}catch(err){alert(err.message)}});
+ bind('[data-open]',el=>{window._fp=joinPath(cur,window._files[+el.dataset.open].name);go('files')});
+ bind('[data-edit]',el=>editFile(joinPath(cur,window._files[+el.dataset.edit].name)));
+ bind('[data-rename]',async el=>{const i=window._files[+el.dataset.rename];
+  const name=prompt('Rename to',i.name);if(!name||name.trim()===i.name)return;
+  try{await api('/api/files/rename','POST',{from:joinPath(cur,i.name),to:joinPath(cur,name.trim())});go('files')}
+  catch(e){alert(e.message)}});
+ bind('[data-fdel]',async el=>{const i=window._files[+el.dataset.fdel];
+  const p=joinPath(cur,i.name);
+  if(!confirm('Delete '+p+'?'))return;
+  try{await api('/api/files?path='+encodeURIComponent(p),'DELETE');go('files')}
+  catch(e){if(i.dir&&confirm(e.message+'\n\nDelete the folder and everything inside it?')){
+    try{await api('/api/files?path='+encodeURIComponent(p)+'&recursive=1','DELETE');go('files')}
+    catch(e2){alert(e2.message)}}else alert(e.message)}})}
+async function editFile(p){try{const d=await api('/api/files/read?path='+encodeURIComponent(p));
+  const ed=$('#editor');if(!ed)return;
+  ed.innerHTML=`<div class="editor"><b class="wrap">${esc(d.path)}</b>
+   <textarea id="f_content" rows="18" spellcheck="false"></textarea>
+   <div class="toolbar"><button class="small" id="f_save">Save</button>
+   <button class="small ghost2" id="f_close">Close</button></div></div>`;
+  $('#f_content').value=d.content;
+  $('#f_save').addEventListener('click',async e=>{e.target.disabled=true;
+   try{await api('/api/files/write','POST',{path:p,content:$('#f_content').value});
+    alert('Saved '+d.path);go('files')}catch(err){alert(err.message);e.target.disabled=false}});
+  $('#f_close').addEventListener('click',()=>{ed.innerHTML=''});
+  ed.scrollIntoView({behavior:'smooth'})}catch(e){alert(e.message)}}
+
 checkSetup();api('/api/stats').then(show).catch(()=>{});

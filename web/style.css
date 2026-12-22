@@ -15,4 +15,16 @@ nav button.on{background:#123a6b}main{flex:1;padding:26px;overflow:auto}
 .tile b{font-size:28px;color:#4dd0a6}table{width:100%;border-collapse:collapse}
 td,th{padding:9px;border-bottom:1px solid #173d68;text-align:left}
 .form{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:14px}
-@media(max-width:700px){aside{width:74px}aside h2,aside p{display:none}}
+button.small{padding:7px 12px;font-size:13px;margin:2px}
+button.danger{background:linear-gradient(90deg,#b3261e,#d9534f)}
+button.ghost2{background:transparent;border:1px solid #24568f}
+button:disabled{opacity:.55;cursor:wait}
+td.actions{white-space:nowrap}.wrap{word-break:break-all}
+.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+.toolbar b{margin-right:auto}
+label.upload{padding:7px 12px;font-size:13px;border-radius:9px;background:linear-gradient(90deg,#1477ff,#00c853);color:#fff;font-weight:600;cursor:pointer}
+.pwbox{background:#0a2e1f;border:1px solid #1e7a55;border-radius:10px;padding:12px;margin-bottom:14px}
+.pwbox code{display:block;font-size:16px;margin:8px 0;word-break:break-all;color:#4dd0a6}
+.editor{border:1px solid #24568f;border-radius:10px;padding:12px;margin-bottom:14px}
+textarea{width:100%;margin:10px 0;padding:11px;border-radius:9px;border:1px solid #24568f;background:#081a31;color:#fff;font-family:ui-monospace,monospace;font-size:13px}
+@media(max-width:700px){aside{width:74px}aside h2,aside p{display:none}main{padding:14px}td.actions{white-space:normal}}

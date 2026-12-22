@@ -27,6 +27,27 @@ label.upload{padding:7px 12px;font-size:13px;border-radius:9px;background:linear
 .pwbox code{display:block;font-size:16px;margin:8px 0;word-break:break-all;color:#4dd0a6}
 .editor{border:1px solid #24568f;border-radius:10px;padding:12px;margin-bottom:14px}
 textarea{width:100%;margin:10px 0;padding:11px;border-radius:9px;border:1px solid #24568f;background:#081a31;color:#fff;font-family:ui-monospace,monospace;font-size:13px}
-@media(max-width:700px){aside{width:74px}aside h2,aside p{display:none}main{padding:14px}td.actions{white-space:normal}}
+@media(max-width:700px){
+html,body{overflow-x:hidden;max-width:100%}
+#app{flex-direction:column;min-height:100vh;width:100%}
+aside{width:100%;max-width:100%;padding:10px 12px;border-right:0;border-bottom:1px solid #173d68;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.slogo{width:44px}
+aside h2{font-size:18px;margin:0}
+aside p{display:none}
+nav{order:3;flex:1 1 100%;display:flex;gap:6px;overflow-x:auto;overflow-y:hidden;padding-bottom:4px;-webkit-overflow-scrolling:touch;scrollbar-width:thin}
+nav button{flex:0 0 auto;width:auto;white-space:nowrap;margin:0;padding:9px 12px}
+aside>button.ghost{width:auto;margin-left:auto;padding:9px 12px}
+main{flex:1;width:100%;min-width:0;padding:14px;overflow-x:hidden}
+main h1{font-size:24px;margin:4px 0 14px}
+#view,.panel,.tile{max-width:100%;min-width:0}
+.grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}
+.form{grid-template-columns:1fr}
+.panel{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table{min-width:540px}
+td,th{overflow-wrap:anywhere}
+td.actions{white-space:normal}
+.toolbar>*{max-width:100%}
+.card{padding:24px 18px}
+}
 .notice{background:#3a2a08;border:1px solid #a97b12;color:#ffe1a1;border-radius:10px;padding:12px;margin-bottom:14px;line-height:1.45}
 input:disabled{opacity:.5;cursor:not-allowed}button.notlive:disabled{cursor:not-allowed;opacity:.55}

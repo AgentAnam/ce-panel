@@ -64,22 +64,22 @@ async function viewWebsites(v){const items=await api('/api/websites');window._si
   <input id="w_domain" placeholder="Domain, e.g. example.com">
   <input id="w_email" type="email" placeholder="SSL email (optional)">
   <button id="w_create">Create website</button></div>
-  <p class="muted">Document root is created automatically. Give an SSL email to issue a certificate at creation, or use the SSL button later.</p>
+  <p class="muted">Document root is created automatically. Give an SSL email to issue a certificate at creation, or use the SSL button later. SSL shows Yes only after a certificate is really issued; a site the agent did not apply (dry-run) stays Pending (dry-run) with SSL No.</p>
   <table><tr><th>Domain</th><th>Root</th><th>SSL</th><th>Status</th><th></th></tr>
   ${items.map((i,n)=>`<tr><td>${esc(i.domain)}</td><td class="wrap">${esc(i.root)}</td>
-   <td>${i.ssl?'Yes':'No'}</td><td>${esc(i.status)}${i.agent_detail?`<div class="muted wrap">${esc(i.agent_detail)}</div>`:''}</td>
+   <td>${i.ssl===true&&i.provisioned!==false?'Yes':'No'}</td><td>${esc(i.status||'pending (dry-run)')}${i.agent_detail?`<div class="muted wrap">${esc(i.agent_detail)}</div>`:''}${i.ssl_error?`<div class="muted wrap">${esc(i.ssl_error)}</div>`:''}</td>
    <td class="actions"><button class="small" data-ssl="${n}">SSL</button>
    <button class="small danger" data-wdel="${n}">Delete</button></td></tr>`).join('')}
   </table></div>`;
  $('#w_create').addEventListener('click',async e=>{e.target.disabled=true;
   try{const r=await api('/api/websites','POST',{domain:$('#w_domain').value.trim(),email:$('#w_email').value.trim()});
-   alert('Website created: '+r.domain+(r.agent_detail?'\n'+r.agent_detail:''));go('websites')}
+   alert((r.provisioned?'Website created: ':'Website saved as pending (dry-run), not applied yet: ')+r.domain+'\nStatus: '+r.status+', SSL: '+(r.ssl?'Yes':'No')+(r.agent_detail?'\n'+r.agent_detail:'')+(r.ssl_error?'\n'+r.ssl_error:''));go('websites')}
   catch(err){alert(err.message);e.target.disabled=false}});
  bind('[data-ssl]',async el=>{const i=window._sites[+el.dataset.ssl];
   const email=prompt('SSL email for '+i.domain,i.email||'');if(email===null)return;
   el.disabled=true;
   try{const r=await api('/api/websites/ssl','POST',{id:i.id,email:email.trim()});
-   alert('SSL issued for '+r.domain+(r.agent_detail?'\n'+r.agent_detail:''));go('websites')}
+   alert(r.ssl?'SSL issued for '+r.domain+(r.agent_detail?'\n'+r.agent_detail:''):'SSL not issued for '+r.domain+' (still No)'+(r.agent_detail?'\n'+r.agent_detail:''));go('websites')}
   catch(err){alert(err.message);el.disabled=false}});
  bind('[data-wdel]',async el=>{const i=window._sites[+el.dataset.wdel];
   if(!confirm('Delete website '+i.domain+'? Its files are kept on disk.'))return;
@@ -97,13 +97,15 @@ async function viewDatabases(v){const items=await api('/api/databases');
   ${pw?`<div class="pwbox"><b>Database password (shown once, save it now):</b>
    <code>${esc(pw)}</code><button class="small" onclick="this.parentElement.remove()">Dismiss</button></div>`:''}
   <table><tr><th>Name</th><th>User</th><th>Status</th><th></th></tr>
-  ${items.map(i=>`<tr><td>${esc(i.name)}</td><td>${esc(i.user)}</td><td>${esc(i.status)}</td>
+  ${items.map(i=>`<tr><td>${esc(i.name)}</td><td>${esc(i.user)}</td><td>${esc(i.status||'pending (dry-run)')}${i.agent_detail?`<div class="muted wrap">${esc(i.agent_detail)}</div>`:''}</td>
    <td><button class="small danger" data-ddel="${esc(i.id)}" data-name="${esc(i.name)}">Delete</button></td></tr>`).join('')}
   </table></div>`;
  $('#d_create').addEventListener('click',async e=>{e.target.disabled=true;
   try{const r=await api('/api/databases','POST',{name:$('#d_name').value.trim(),
     user:$('#d_user').value.trim(),password:$('#d_pw').value});
-   window._dbPw=r.db_password||'';go('databases')}
+   window._dbPw=r.db_password||'';
+   if(!r.provisioned)alert('Database saved as pending (dry-run), not created yet: '+r.name+'\nStatus: '+r.status+(r.agent_detail?'\n'+r.agent_detail:''));
+   go('databases')}
   catch(err){alert(err.message);e.target.disabled=false}});
  bind('[data-ddel]',async el=>{if(!confirm('Delete database '+el.dataset.name+' and its user? This cannot be undone.'))return;
   try{await api('/api/databases?id='+encodeURIComponent(el.dataset.ddel),'DELETE');go('databases')}

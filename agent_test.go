@@ -331,6 +331,9 @@ func TestDryRunWhenNoSocket(t *testing.T) {
 		t.Fatalf("dry-run applied=%v ssl_issued=%v, want false/false", resp.Applied, resp.SSLIssued)
 	}
 	mustContain(t, resp.Detail, "dry-run", "not present")
+	if resp.Detail != "agent socket not present; dry-run only, no changes applied" {
+		t.Fatalf("dry-run detail = %q, want short wording without socket path", resp.Detail)
+	}
 	for _, req := range []AgentRequest{
 		{Action: "ssl.issue", Domain: "example.com", Email: "admin@example.com", SSL: true},
 		{Action: "database.create", Name: "appdb", User: "appuser"},

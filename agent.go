@@ -991,8 +991,8 @@ func (a *Agent) Call(req AgentRequest) AgentResponse {
 	}
 	// Applied/SSLIssued stay false: nothing was applied and no
 	// certificate was issued, whatever the request asked for.
-	resp := AgentResponse{OK: true, Applied: false, SSLIssued: false, Detail: fmt.Sprintf(
-		"agent socket not present at %s; dry-run only, no changes applied", socket)}
+	resp := AgentResponse{OK: true, Applied: false, SSLIssued: false,
+		Detail: "agent socket not present; dry-run only, no changes applied"}
 	if req.Action == "service.status" {
 		// Read-only: safe to answer locally even without the agent.
 		if req.Service != "" {

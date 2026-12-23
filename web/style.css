@@ -23,7 +23,7 @@ button.small{padding:7px 12px;font-size:13px;margin:2px}
 button.danger{background:linear-gradient(90deg,#b3261e,#d9534f)}
 button.ghost2{background:transparent;border:1px solid #24568f}
 button:disabled{opacity:.55;cursor:wait}
-td.actions{white-space:nowrap}.wrap{word-break:break-all}
+td.actions{white-space:nowrap}.wrap{overflow-wrap:break-word;word-break:normal}
 .toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
 .toolbar b{margin-right:auto}
 label.upload{padding:7px 12px;font-size:13px;border-radius:9px;background:linear-gradient(90deg,#1477ff,#00c853);color:#fff;font-weight:600;cursor:pointer}
@@ -48,7 +48,7 @@ table,tbody,tr,td{display:block;width:100%}
 table{min-width:0}
 tr:has(>th){display:none}
 tr{border:1px solid #173d68;border-radius:10px;padding:8px 10px;margin-bottom:10px;background:#0a1c34}
-td{border-bottom:0;padding:5px 0;overflow-wrap:anywhere}
+td{border-bottom:0;padding:5px 0;overflow-wrap:break-word;word-break:normal}
 td[data-label]::before{content:attr(data-label);display:block;font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:#8fb3d9;margin-bottom:2px}
 td.actions{display:flex;flex-wrap:wrap;gap:6px;padding-top:8px}
 td.actions button{flex:1 1 auto;min-height:40px;margin:0}

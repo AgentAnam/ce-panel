@@ -10,7 +10,7 @@
 #   CE_ADMIN_PASSWORD='...' sudo -E ./install.sh
 # Bind address: CE_BIND, default 127.0.0.1 (localhost only). Reach it through
 # an SSH/Tailscale tunnel, or set CE_BIND to a Tailscale/private IP.
-# Do not bind 0.0.0.0 / open port 12321 to the internet: login is plain HTTP.
+# Public/all-interface CE_BIND (0.0.0.0, ::, public IP) is refused: plain HTTP.
 # Hosting stack (Nginx + PHP-FPM + MariaDB + certbot) is opt-in so a
 # panel-only update stays fast:
 #   CE_INSTALL_STACK=1 sudo -E ./install.sh
@@ -31,9 +31,24 @@ fi
 case "$bind" in
   *[!0-9A-Za-z.:_-]*|"") echo "Bad CE_BIND: $bind"; exit 1 ;;
 esac
-if [ "$bind" = "0.0.0.0" ] || [ "$bind" = "::" ]; then
-  echo "WARNING: CE_BIND=$bind exposes the plain-HTTP panel on all interfaces."
-  echo "Use 127.0.0.1 (tunnel) or a Tailscale/private IP instead, unless a TLS proxy/firewall protects it."
+# Refuse public/all-interface binds: login is plain HTTP, no panel TLS yet.
+# Allowed: localhost, loopback, RFC1918 private, Tailscale CGNAT
+# 100.64.0.0/10, link-local, IPv6 ::1 / ULA (fc00::/7) / fe80::/10.
+# The panel binary enforces the same rule (validateBind in main.go).
+bind_ok=0
+case "$bind" in
+  localhost|127.*|10.*|192.168.*|169.254.*|::1|[Ff][Ee]80:*|[Ff][CcDd]*:*) bind_ok=1 ;;
+  172.*)
+    _o2=$(printf %s "$bind" | cut -d. -f2)
+    case "$_o2" in ''|*[!0-9]*) ;; *) [ "$_o2" -ge 16 ] && [ "$_o2" -le 31 ] && bind_ok=1 ;; esac ;;
+  100.*)
+    _o2=$(printf %s "$bind" | cut -d. -f2)
+    case "$_o2" in ''|*[!0-9]*) ;; *) [ "$_o2" -ge 64 ] && [ "$_o2" -le 127 ] && bind_ok=1 ;; esac ;;
+esac
+if [ "$bind_ok" != 1 ]; then
+  echo "Refusing CE_BIND=$bind: public/all-interface/hostname binds are not allowed (plain-HTTP login)."
+  echo "Use 127.0.0.1 (SSH tunnel), a private LAN IP, or a Tailscale IP (100.64.0.0/10)."
+  exit 1
 fi
 if [ "$install_stack" != 0 ] && [ "$install_stack" != 1 ]; then
   echo "NOTE: CE_INSTALL_STACK=$install_stack is not 1; treating it as off."

@@ -32,6 +32,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"os"
@@ -45,6 +46,10 @@ import (
 	"sync"
 	"time"
 )
+
+// Agent socket messages are typed and small; cap reads both ways so a
+// malformed peer cannot stream unbounded JSON into panel or agent.
+const maxAgentMessageBytes = 1 << 20
 
 // AgentRequest is one typed operation for the root agent.
 type AgentRequest struct {
@@ -1021,7 +1026,7 @@ func (a *Agent) callSocket(socket string, req AgentRequest) AgentResponse {
 		return errResponse("send agent request: %v", err)
 	}
 	var resp AgentResponse
-	if err := json.NewDecoder(bufio.NewReader(conn)).Decode(&resp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(bufio.NewReader(conn), maxAgentMessageBytes)).Decode(&resp); err != nil {
 		return errResponse("read agent response: %v", err)
 	}
 	return resp
@@ -1077,7 +1082,7 @@ func RunAgent() error {
 
 func handleAgentConn(conn net.Conn, agent *Agent) {
 	defer conn.Close()
-	decoder := json.NewDecoder(bufio.NewReader(conn))
+	decoder := json.NewDecoder(io.LimitReader(bufio.NewReader(conn), maxAgentMessageBytes))
 	encoder := json.NewEncoder(conn)
 	for {
 		var req AgentRequest

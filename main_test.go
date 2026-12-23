@@ -16,7 +16,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // Tests run against a temp data dir with CE_AGENT_LOCAL unset, so the
@@ -504,4 +506,268 @@ func TestLoginThrottle(t *testing.T) {
 	if a.loginLocked(key) != 0 {
 		t.Fatal("success did not clear lockout")
 	}
+}
+
+// Password verification must not hold the store lock: PBKDF2 at a high
+// iteration count takes long enough to observe that another goroutine
+// can take a.s.mu while the login is still verifying.
+func TestLoginVerifyOutsideStoreLock(t *testing.T) {
+	t.Setenv("CE_ADMIN_PASSWORD", "")
+	dataDir := t.TempDir()
+	t.Setenv("CE_WWW_DIR", filepath.Join(dataDir, "www"))
+	a := newApp(dataDir)
+	salt := []byte("0123456789abcdef")
+	key, err := pbkdf2.Key(sha256.New, "correct-password-1", salt, 1500000, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.s.mu.Lock()
+	a.s.Admin.User = "Agent"
+	a.s.Admin.Salt = hex.EncodeToString(salt)
+	a.s.Admin.Hash = fmt.Sprintf("pbkdf2-sha256$1500000$%s$%s",
+		hex.EncodeToString(salt), hex.EncodeToString(key))
+	a.s.mu.Unlock()
+
+	req := httptest.NewRequest("POST", "/api/login",
+		strings.NewReader(`{"User":"Agent","Password":"correct-password-1"}`))
+	req.RemoteAddr = "203.0.113.7:12345"
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.login(rec, req)
+	}()
+	storeFreeDuringVerify := false
+	deadline := time.Now().Add(10 * time.Second)
+	for !storeFreeDuringVerify && time.Now().Before(deadline) {
+		select {
+		case <-done:
+			t.Fatal("login finished before the store lock was observed free")
+		default:
+		}
+		if a.s.mu.TryLock() {
+			// Confirm the login is still running while we hold it.
+			select {
+			case <-done:
+			default:
+				storeFreeDuringVerify = true
+			}
+			a.s.mu.Unlock()
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	<-done
+	if !storeFreeDuringVerify {
+		t.Fatal("store lock was held during password verification")
+	}
+	if rec.Code != 200 {
+		t.Fatalf("login status %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+}
+
+// Concurrent logins against a legacy hash both succeed and the stored
+// hash ends up upgraded to PBKDF2 (snapshot/re-lock must not reject
+// the second login or trust stale credentials).
+func TestConcurrentLegacyLogins(t *testing.T) {
+	t.Setenv("CE_ADMIN_PASSWORD", "")
+	dataDir := t.TempDir()
+	t.Setenv("CE_WWW_DIR", filepath.Join(dataDir, "www"))
+	a := newApp(dataDir)
+	legacySalt := "0123456789abcdef0123456789abcdef"
+	a.s.mu.Lock()
+	a.s.Admin.User = "Agent"
+	a.s.Admin.Salt = legacySalt
+	a.s.Admin.Hash = legacyHashPw(legacySalt, "correct-password-1")
+	a.s.mu.Unlock()
+
+	codes := make([]int, 2)
+	var wg sync.WaitGroup
+	for i := range codes {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			req := httptest.NewRequest("POST", "/api/login",
+				strings.NewReader(`{"User":"Agent","Password":"correct-password-1"}`))
+			req.RemoteAddr = fmt.Sprintf("203.0.113.%d:12345", 10+i)
+			rec := httptest.NewRecorder()
+			a.login(rec, req)
+			codes[i] = rec.Code
+		}(i)
+	}
+	wg.Wait()
+	for i, code := range codes {
+		if code != 200 {
+			t.Fatalf("concurrent legacy login %d status %d, want 200", i, code)
+		}
+	}
+	a.s.mu.Lock()
+	stored := a.s.Admin.Hash
+	a.s.mu.Unlock()
+	if !strings.HasPrefix(stored, "pbkdf2-sha256$600000$") {
+		t.Fatalf("stored hash not upgraded after legacy login: %q", stored)
+	}
+}
+
+// CE_BIND: public/all-interface/hostname refused; loopback, private,
+// Tailscale CGNAT and IPv6 ULA/link-local allowed.
+func TestValidateBind(t *testing.T) {
+	for _, ok := range []string{"127.0.0.1", "localhost", "10.0.0.5",
+		"172.16.0.5", "172.31.255.1", "192.168.1.5", "100.64.0.1",
+		"100.64.1.1", "100.127.255.1", "::1", "fd00::1", "fe80::1"} {
+		if err := validateBind(ok); err != nil {
+			t.Fatalf("validateBind(%q) refused: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"0.0.0.0", "::", "8.8.8.8", "203.0.113.7",
+		"100.63.0.1", "100.128.0.1", "172.32.0.1", "example.com",
+		"panel.example.com", "", "999.1.1.1", "224.0.0.1"} {
+		if err := validateBind(bad); err == nil {
+			t.Fatalf("validateBind(%q) allowed, want refusal", bad)
+		}
+	}
+}
+
+// Setup-order evidence + body limits:
+//   - login before setup is 409 even with an oversized body;
+//   - unauthenticated Email/DNS is 401 (auth before 501), then 501;
+//   - oversized setup/login/settings/API bodies are 413;
+//   - second setup is 409 even with an oversized body.
+func TestSetupOrderAndBodyLimits(t *testing.T) {
+	t.Setenv("CE_ADMIN_PASSWORD", "")
+	srv := httptest.NewServer(newApp(t.TempDir()).handler())
+	defer srv.Close()
+	c := newTestClient(t, srv.URL)
+	big := strings.Repeat("x", maxAuthJSONBytes+1024)
+	raw := func(method, path, body string) int {
+		req, err := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := c.hc.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+	if code := raw("POST", "/api/login", `{"User":"Agent","Password":"`+big+`"}`); code != 409 {
+		t.Fatalf("login before setup (oversized) = %d, want 409", code)
+	}
+	for _, p := range []string{"/api/emails", "/api/dns"} {
+		code, body := c.do("POST", p, map[string]any{"x": "y"})
+		wantStatus(t, code, 401, "anon POST "+p+" auth before 501", body)
+	}
+	if code := raw("POST", "/api/setup", `{"User":"Agent","Password":"`+big+`","Confirm":"`+big+`"}`); code != 413 {
+		t.Fatalf("oversized setup = %d, want 413", code)
+	}
+	code, body := c.do("POST", "/api/setup", map[string]any{
+		"User": "Agent", "Password": "correct-horse-battery", "Confirm": "correct-horse-battery"})
+	wantStatus(t, code, 201, "setup", body)
+	if code := raw("POST", "/api/setup", `{"User":"Agent","Password":"`+big+`"}`); code != 409 {
+		t.Fatalf("second setup (oversized) = %d, want 409", code)
+	}
+	for _, p := range []string{"/api/emails", "/api/dns"} {
+		code, body = c.do("POST", p, map[string]any{"x": "y"})
+		wantStatus(t, code, 501, "auth POST "+p, body)
+	}
+	if code := raw("POST", "/api/login", `{"User":"Agent","Password":"`+big+`"}`); code != 413 {
+		t.Fatalf("oversized login = %d, want 413", code)
+	}
+	if code := raw("POST", "/api/settings", `{"panel_name":"`+big+`"}`); code != 413 {
+		t.Fatalf("oversized settings = %d, want 413", code)
+	}
+	bigAPI := strings.Repeat("y", maxJSONBytes+1024)
+	if code := raw("POST", "/api/websites", `{"domain":"`+bigAPI+`.example.com"}`); code != 413 {
+		t.Fatalf("oversized website create = %d, want 413", code)
+	}
+	if code := raw("POST", "/api/websites", `{"domain":"ok.example.com"} {"extra":1}`); code != 400 {
+		t.Fatalf("trailing JSON = %d, want 400", code)
+	}
+}
+
+// Legacy normalisation is persisted to store.json on load, not only
+// applied to list responses.
+func TestLegacyNormalisationPersistedOnLoad(t *testing.T) {
+	t.Setenv("CE_ADMIN_PASSWORD", "")
+	dir := t.TempDir()
+	legacy := map[string]any{
+		"admin":    map[string]any{"user": "", "salt": "", "hash": ""},
+		"settings": map[string]any{"panel_name": "CE Panel", "panel_port": 12321},
+		"data": map[string]any{
+			"websites": []map[string]any{{"id": "w1", "domain": "example.com",
+				"ssl": true, "status": "active",
+				"agent_detail": "agent socket not present; dry-run only, no changes applied"}},
+			"emails": []map[string]any{{"id": "e1", "address": "old@example.com", "status": "active"}},
+			"dns":    []map[string]any{{"id": "d1", "name": "www", "type": "A", "value": "192.0.2.1", "status": "active"}},
+		},
+		"audit": []any{},
+	}
+	b, _ := json.Marshal(legacy)
+	if err := os.WriteFile(filepath.Join(dir, "store.json"), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_ = newApp(dir) // load + verify-save must persist the repair
+	out, err := os.ReadFile(filepath.Join(dir, "store.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var store struct {
+		Data map[string][]map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(out, &store); err != nil {
+		t.Fatal(err)
+	}
+	w := store.Data["websites"][0]
+	if w["status"] != pendingDryRunStatus || w["ssl"] != false || w["provisioned"] != false {
+		t.Fatalf("persisted legacy website = %v, want pending (dry-run), ssl=false", w)
+	}
+	for _, coll := range []string{"emails", "dns"} {
+		r := store.Data[coll][0]
+		if r["status"] != notLiveStatus || r["provisioned"] != false {
+			t.Fatalf("persisted legacy %s = %v, want %q, provisioned=false", coll, r, notLiveStatus)
+		}
+	}
+}
+
+// DNS legacy list is capped with total-count headers; website
+// creation stops at its cap before any agent work.
+func TestRecordCaps(t *testing.T) {
+	t.Setenv("CE_ADMIN_PASSWORD", "")
+	app := newApp(t.TempDir())
+	for i := 0; i < maxDNSRecords+5; i++ {
+		app.s.Data["dns"] = append(app.s.Data["dns"],
+			Record{"id": fmt.Sprint(i), "name": "www", "type": "A", "value": "192.0.2.1", "status": "active"})
+	}
+	for i := 0; i < maxWebsites; i++ {
+		app.s.Data["websites"] = append(app.s.Data["websites"],
+			Record{"id": fmt.Sprint(i), "domain": fmt.Sprintf("s%d.example.com", i), "status": "active", "applied": true})
+	}
+	srv := httptest.NewServer(app.handler())
+	defer srv.Close()
+	c := newTestClient(t, srv.URL)
+	code, body := c.do("POST", "/api/setup", map[string]any{
+		"User": "Agent", "Password": "correct-horse-battery", "Confirm": "correct-horse-battery"})
+	wantStatus(t, code, 201, "setup", body)
+
+	req, _ := http.NewRequest("GET", srv.URL+"/api/dns", nil)
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var items []map[string]any
+	json.NewDecoder(resp.Body).Decode(&items)
+	resp.Body.Close()
+	if len(items) != maxDNSRecords ||
+		resp.Header.Get("X-Total-Count") != fmt.Sprint(maxDNSRecords+5) {
+		t.Fatalf("dns list len=%d total=%q, want cap %d with total header",
+			len(items), resp.Header.Get("X-Total-Count"), maxDNSRecords)
+	}
+	// Seeded DNS repair was persisted by the list, too.
+	if app.s.Data["dns"][0]["status"] != notLiveStatus {
+		t.Fatalf("dns record in store = %v, want persisted %q", app.s.Data["dns"][0], notLiveStatus)
+	}
+	code, body = c.do("POST", "/api/websites", map[string]any{"domain": "one-more.example.com"})
+	wantStatus(t, code, 409, "website cap", body)
 }

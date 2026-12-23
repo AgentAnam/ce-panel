@@ -16,6 +16,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -225,6 +226,11 @@ func loadStore(dir string) *Store {
 	if s.Settings == nil {
 		s.Settings = map[string]any{"panel_name": "CE Panel", "panel_port": 12321}
 	}
+	// Legacy normalisation is persisted, not just applied to list
+	// copies: records an older build saved as active/ssl=true for a
+	// dry-run (or active Email/DNS) are repaired in the store itself,
+	// and the save() below writes the repaired state to disk.
+	normaliseStoreData(s)
 	if s.Admin.User == "" {
 		// Optional env path: CE_ADMIN_PASSWORD (12+ chars) creates the admin
 		// on first run. Without it the panel starts in first-run setup mode
@@ -273,6 +279,10 @@ type App struct {
 	s       *Store
 	dataDir string
 	agent   *Agent
+	// loginMu serialises login attempts so PBKDF2 verification can run
+	// outside the store lock (see login) without parallel guesses all
+	// passing the throttle check before any failure is recorded.
+	loginMu sync.Mutex
 	// Login throttling state (in-memory; a restart clears lockouts).
 	failMu     sync.Mutex
 	loginFails map[string]*loginAttempt
@@ -416,9 +426,34 @@ func cValue(c *http.Cookie, err error) string {
 	return c.Value
 }
 
-// decodeJSON reads a bounded JSON body.
+// Request body size limits. Every JSON endpoint is bounded: a small
+// cap for ordinary API calls, a tighter one for auth/setup/settings,
+// and a larger one only for file-write (512KB text + JSON escaping).
+// Oversized bodies get 413, never a silent truncation or unbounded read.
+const (
+	maxJSONBytes     = 64 << 10
+	maxAuthJSONBytes = 16 << 10
+	maxFileJSONBytes = 1 << 20
+)
+
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(v); err != nil {
+	return decodeJSONLimit(w, r, v, maxJSONBytes)
+}
+
+func decodeJSONLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(v); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			errOut(w, 413, "request body too large")
+		} else {
+			errOut(w, 400, "bad json")
+		}
+		return false
+	}
+	// Reject trailing data after the first JSON value.
+	if dec.More() {
 		errOut(w, 400, "bad json")
 		return false
 	}
@@ -583,17 +618,34 @@ func normaliseProvisioned(coll string, items []Record) []Record {
 	return out
 }
 
-func (a *App) listRecords(w http.ResponseWriter, coll string) {
-	a.s.mu.Lock()
-	defer a.s.mu.Unlock()
-	items := a.s.Data[coll]
-	if items == nil {
-		items = []Record{}
+// Record caps (1GB profile): creation stops at the cap instead of
+// growing the JSON store without bound. Email/DNS creation is 501
+// today; their caps bound legacy lists returned in one response.
+const (
+	maxWebsites     = 200
+	maxDatabases    = 200
+	maxEmailRecords = 500
+	maxDNSRecords   = 500
+)
+
+func recordCap(coll string) int {
+	switch coll {
+	case "websites":
+		return maxWebsites
+	case "databases":
+		return maxDatabases
+	case "emails":
+		return maxEmailRecords
+	case "dns":
+		return maxDNSRecords
 	}
+	return 0
+}
+
+// normaliseRecords returns repaired copies for one collection.
+func normaliseRecords(coll string, items []Record) []Record {
 	if coll == "emails" || coll == "dns" {
-		// Normalise copies so records created before this fix (which
-		// defaulted to "active") are never reported as live.
-		normalised := make([]Record, len(items))
+		out := make([]Record, len(items))
 		for i, item := range items {
 			cp := make(Record, len(item)+2)
 			for k, v := range item {
@@ -601,12 +653,53 @@ func (a *App) listRecords(w http.ResponseWriter, coll string) {
 			}
 			cp["status"] = notLiveStatus
 			cp["provisioned"] = false
-			normalised[i] = cp
+			out[i] = cp
+		}
+		return out
+	}
+	if coll == "websites" || coll == "databases" {
+		return normaliseProvisioned(coll, items)
+	}
+	return items
+}
+
+func recordsEqual(a, b []Record) bool {
+	ab, _ := json.Marshal(a)
+	bb, _ := json.Marshal(b)
+	return bytes.Equal(ab, bb)
+}
+
+// normaliseStoreData repairs legacy records in the store itself.
+// Caller: loadStore, before its verify-save, so the repair persists.
+func normaliseStoreData(s *Store) {
+	for _, coll := range []string{"websites", "databases", "emails", "dns"} {
+		if items, ok := s.Data[coll]; ok {
+			s.Data[coll] = normaliseRecords(coll, items)
+		}
+	}
+}
+
+func (a *App) listRecords(w http.ResponseWriter, coll string) {
+	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
+	items := a.s.Data[coll]
+	if items == nil {
+		items = []Record{}
+	}
+	normalised := normaliseRecords(coll, items)
+	if !recordsEqual(normalised, items) {
+		// Persist the repair, not just the response copy, so the
+		// store on disk stops claiming active/live for legacy rows.
+		a.s.Data[coll] = normalised
+		if err := a.s.save(); err != nil {
+			log.Printf("store save failed: %v", err)
 		}
 		items = normalised
 	}
-	if coll == "websites" || coll == "databases" {
-		items = normaliseProvisioned(coll, items)
+	if cap := recordCap(coll); cap > 0 && len(items) > cap {
+		w.Header().Set("X-Total-Count", strconv.Itoa(len(items)))
+		w.Header().Set("X-Record-Cap", strconv.Itoa(cap))
+		items = items[:cap]
 	}
 	jsonOut(w, 200, items)
 }
@@ -616,8 +709,8 @@ func (a *App) listRecords(w http.ResponseWriter, coll string) {
 // 12+ character password entered twice. Once an admin exists, POST is 409.
 func (a *App) setup(w http.ResponseWriter, r *http.Request) {
 	a.s.mu.Lock()
-	defer a.s.mu.Unlock()
 	exists := a.s.Admin.User != ""
+	a.s.mu.Unlock()
 	if r.Method == "GET" {
 		jsonOut(w, 200, map[string]any{"setup_required": !exists, "user": "Agent"})
 		return
@@ -631,8 +724,7 @@ func (a *App) setup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct{ User, Password, Confirm string }
-	if json.NewDecoder(r.Body).Decode(&in) != nil {
-		errOut(w, 400, "bad json")
+	if !decodeJSONLimit(w, r, &in, maxAuthJSONBytes) {
 		return
 	}
 	if in.User != "" && in.User != "Agent" {
@@ -647,8 +739,18 @@ func (a *App) setup(w http.ResponseWriter, r *http.Request) {
 		errOut(w, 400, "passwords do not match")
 		return
 	}
+	// PBKDF2 (600k iterations) runs outside the store lock so first-run
+	// setup cannot stall every other panel request; the re-lock below
+	// re-checks that no admin appeared while hashing.
+	salt, hash := hashPw(in.Password)
+	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
+	if a.s.Admin.User != "" {
+		errOut(w, 409, "admin already set up")
+		return
+	}
 	a.s.Admin.User = "Agent"
-	a.s.Admin.Salt, a.s.Admin.Hash = hashPw(in.Password)
+	a.s.Admin.Salt, a.s.Admin.Hash = salt, hash
 	a.s.audit("setup", "admin created")
 	if !a.persist(w) {
 		a.s.Admin.User, a.s.Admin.Salt, a.s.Admin.Hash = "", "", ""
@@ -664,44 +766,89 @@ func (a *App) setup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) login(w http.ResponseWriter, r *http.Request) {
-	var in struct{ User, Password string }
-	json.NewDecoder(r.Body).Decode(&in)
+	// Setup order first: before first-run setup, login is 409
+	// whatever the body contains (even oversized/malformed).
 	a.s.mu.Lock()
-	defer a.s.mu.Unlock()
-	if a.s.Admin.User == "" {
+	needsSetup := a.s.Admin.User == ""
+	a.s.mu.Unlock()
+	if needsSetup {
 		errOut(w, 409, "first-run setup required")
 		return
 	}
+	var in struct{ User, Password string }
+	if !decodeJSONLimit(w, r, &in, maxAuthJSONBytes) {
+		return
+	}
+	// Serialise attempts (throttle stays exact), but never hold the
+	// store lock across PBKDF2: 600k iterations take ~0.5-1s on a
+	// 1-vCPU server and would stall every other panel request.
+	a.loginMu.Lock()
+	defer a.loginMu.Unlock()
 	key := loginKey(r, in.User)
 	if wait := a.loginLocked(key); wait > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(wait))
 		errOut(w, 429, "too many failed logins; try again later")
 		return
 	}
-	pwOK, needsRehash := verifyPw(a.s.Admin.Hash, a.s.Admin.Salt, in.Password)
-	ok := in.User == a.s.Admin.User && pwOK
-	if !ok {
-		a.loginFailed(key)
-		a.s.audit("login_failed", in.User)
-		_ = a.s.save()
-		errOut(w, 401, "invalid credentials")
+	for {
+		// Snapshot the admin credentials, then verify outside the
+		// store lock.
+		a.s.mu.Lock()
+		snapUser, snapSalt, snapHash := a.s.Admin.User, a.s.Admin.Salt, a.s.Admin.Hash
+		a.s.mu.Unlock()
+		if snapUser == "" {
+			errOut(w, 409, "first-run setup required")
+			return
+		}
+		pwOK, needsRehash := verifyPw(snapHash, snapSalt, in.Password)
+		ok := in.User == snapUser && pwOK
+		var newSalt, newHash string
+		if ok && needsRehash {
+			// Transparent upgrade of a legacy/low-iteration hash,
+			// also computed outside the store lock.
+			newSalt, newHash = hashPw(in.Password)
+		}
+		// Re-lock and confirm the credentials are unchanged before
+		// trusting the verification. If they changed while PBKDF2
+		// ran (e.g. a concurrent login rehashed a legacy hash),
+		// discard the stale result and re-verify against the
+		// current credentials instead of logging in on old ones.
+		a.s.mu.Lock()
+		if a.s.Admin.User != snapUser || a.s.Admin.Salt != snapSalt || a.s.Admin.Hash != snapHash {
+			a.s.mu.Unlock()
+			continue
+		}
+		if !ok {
+			a.loginFailed(key)
+			a.s.audit("login_failed", in.User)
+			_ = a.s.save()
+			a.s.mu.Unlock()
+			errOut(w, 401, "invalid credentials")
+			return
+		}
+		a.loginSucceeded(key)
+		if needsRehash {
+			// persist() below saves the upgraded hash with the
+			// login audit entry.
+			a.s.Admin.Salt, a.s.Admin.Hash = newSalt, newHash
+			a.s.audit("password_rehashed", in.User)
+		}
+		tok := randHex(32)
+		a.s.sessions[tok] = time.Now().Add(12 * time.Hour)
+		a.s.audit("login", in.User)
+		if !a.persist(w) {
+			delete(a.s.sessions, tok)
+			if needsRehash {
+				a.s.Admin.Salt, a.s.Admin.Hash = snapSalt, snapHash
+			}
+			a.s.mu.Unlock()
+			return
+		}
+		a.s.mu.Unlock()
+		http.SetCookie(w, &http.Cookie{Name: "ce_session", Value: tok, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 43200})
+		jsonOut(w, 200, map[string]string{"ok": "logged in", "user": in.User})
 		return
 	}
-	a.loginSucceeded(key)
-	if needsRehash {
-		// Transparent upgrade of a legacy/low-iteration hash; the
-		// persist() below saves it with the login audit entry.
-		a.s.Admin.Salt, a.s.Admin.Hash = hashPw(in.Password)
-		a.s.audit("password_rehashed", in.User)
-	}
-	tok := randHex(32)
-	a.s.sessions[tok] = time.Now().Add(12 * time.Hour)
-	a.s.audit("login", in.User)
-	if !a.persist(w) {
-		return
-	}
-	http.SetCookie(w, &http.Cookie{Name: "ce_session", Value: tok, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 43200})
-	jsonOut(w, 200, map[string]string{"ok": "logged in", "user": in.User})
 }
 func (a *App) logout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie("ce_session"); err == nil {
@@ -769,8 +916,13 @@ func (a *App) createWebsite(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Duplicate check before doing any privileged work.
+	// Duplicate + cap check before doing any privileged work.
 	a.s.mu.Lock()
+	if len(a.s.Data["websites"]) >= maxWebsites {
+		a.s.mu.Unlock()
+		errOut(w, 409, "website limit reached for this server profile")
+		return
+	}
 	for _, it := range a.s.Data["websites"] {
 		if strings.EqualFold(recStr(it, "domain"), domain) {
 			a.s.mu.Unlock()
@@ -986,6 +1138,11 @@ func (a *App) createDatabase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.s.mu.Lock()
+	if len(a.s.Data["databases"]) >= maxDatabases {
+		a.s.mu.Unlock()
+		errOut(w, 409, "database limit reached for this server profile")
+		return
+	}
 	for _, it := range a.s.Data["databases"] {
 		if recStr(it, "name") == name {
 			a.s.mu.Unlock()
@@ -1387,7 +1544,7 @@ func (a *App) writeFile(w http.ResponseWriter, r *http.Request) {
 		Path    string `json:"path"`
 		Content string `json:"content"`
 	}
-	if !decodeJSON(w, r, &in) {
+	if !decodeJSONLimit(w, r, &in, maxFileJSONBytes) {
 		return
 	}
 	if len(in.Content) > maxTextBytes {
@@ -1631,13 +1788,15 @@ func (a *App) settings(w http.ResponseWriter, r *http.Request) {
 	defer a.s.mu.Unlock()
 	if r.Method == "POST" {
 		var in map[string]any
-		json.NewDecoder(r.Body).Decode(&in)
+		if !decodeJSONLimit(w, r, &in, maxAuthJSONBytes) {
+			return
+		}
 		for k, v := range in {
 			if k == "panel_name" || k == "panel_port" {
 				a.s.Settings[k] = v
 			}
 		}
-		a.s.audit("settings", fmt.Sprint(in))
+		a.s.audit("settings", "panel settings updated")
 		if !a.persist(w) {
 			return
 		}
@@ -1693,6 +1852,33 @@ func (a *App) handler() http.Handler {
 	return gzipHandler(mux)
 }
 
+// validateBind refuses public/all-interface binds. Login is plain
+// HTTP with no panel TLS yet, so CE_BIND must be loopback, a private
+// LAN address, a Tailscale/CGNAT address (100.64.0.0/10), an IPv6
+// ULA/link-local address, or "localhost". 0.0.0.0, ::, public IPs
+// and hostnames (which could resolve public) are refused outright —
+// put a TLS reverse proxy on loopback if public access is ever needed.
+func validateBind(bind string) error {
+	if bind == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(bind)
+	if ip == nil {
+		return fmt.Errorf("bad CE_BIND %q: use 127.0.0.1, a private/Tailscale IP, or localhost (hostnames and public binds are refused; panel login is plain HTTP)", bind)
+	}
+	if ip.IsUnspecified() || ip.IsMulticast() {
+		return fmt.Errorf("refusing CE_BIND=%s: all-interface/multicast bind would expose the plain-HTTP panel; use 127.0.0.1 or a private/Tailscale IP", bind)
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+		return nil
+	}
+	// Tailscale uses CGNAT 100.64.0.0/10, which IsPrivate excludes.
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		return nil
+	}
+	return fmt.Errorf("refusing public CE_BIND=%s: panel login is plain HTTP; use 127.0.0.1, a private/Tailscale IP, or a TLS reverse proxy on loopback", bind)
+}
+
 func main() {
 	// Root agent mode: `ce-panel agent` runs the privileged agent
 	// (agent.go) instead of the web panel.
@@ -1720,12 +1906,15 @@ func main() {
 	if bind == "" {
 		bind = "127.0.0.1"
 	}
+	if err := validateBind(bind); err != nil {
+		log.Fatal(err)
+	}
 	if a.s.Admin.User == "" {
 		log.Printf("first-run setup required: open the panel and set the Agent password (12+ characters)")
 	}
 	log.Printf("CE Panel %s by codEEnum listening on %s:%s (data=%s, www=%s)", version, bind, port, dataDir, a.wwwRoot())
 	srv := &http.Server{
-		Addr:    bind + ":" + port,
+		Addr:    net.JoinHostPort(bind, port),
 		Handler: a.handler(),
 		// Slowloris guard on headers; generous read/write for 32MB
 		// uploads and certbot-backed SSL requests on slow links.

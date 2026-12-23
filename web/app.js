@@ -46,7 +46,7 @@ async function go(k){$('#title').textContent=pages[k];document.querySelectorAll(
    <td class="actions"><button class="small danger" data-del="${esc(i.id)}">Delete record</button></td></tr>`).join('')
     :`<tr><td colspan="${fields[k].length+2}" class="muted">No records. Adding opens when ${what.toLowerCase()} provisioning is live.</td></tr>`}
    </table></div>`;
-   bind('[data-del]',el=>del(k,el.dataset.del))}
+   bind('[data-del]',el=>del(k,el.dataset.del,items.find(i=>i.id==el.dataset.del)))}
   else if(k=='settings'){const s=await api('/api/settings');
    v.innerHTML=`<div class="panel"><label class="field">Panel name<input id="sn" value="${esc(s.panel_name)}"></label><label class="field">Panel port<input id="sp" type="number" value="${esc(s.panel_port)}"></label>
    <button onclick="saveSettings()">Save</button><p class="muted">Port change applies on restart.</p></div>`}
@@ -56,7 +56,8 @@ async function go(k){$('#title').textContent=pages[k];document.querySelectorAll(
 async function add(k){if(fields[k]){alert('Not live yet: email and DNS are records only and adding is disabled until provisioning is available.');return}
  const b={};fields[k].forEach(f=>b[f]=$('#f_'+f).value);
  try{await api('/api/'+k,'POST',b);go(k)}catch(e){alert(e.message)}}
-async function del(k,id){if(!confirm('Delete this item?'))return;
+async function del(k,id,i){const label=k=='emails'?('email record '+(i&&i.address||'')):('DNS record '+((i&&i.name||'')+' '+(i&&i.type||'')+' '+(i&&i.value||'')));
+ if(!confirm('Delete '+label.trim()+'?\n\nThis removes only the panel record. '+(k=='emails'?'No mailbox exists (email is not live), so no mail is deleted.':'No DNS record is published (DNS is not live), so nothing changes on the internet.')))return;
  try{await api('/api/'+k+'?id='+encodeURIComponent(id),'DELETE');go(k)}catch(e){alert(e.message)}}
 async function saveSettings(){await api('/api/settings','POST',{panel_name:$('#sn').value,panel_port:+$('#sp').value});alert('Saved')}
 
@@ -84,7 +85,7 @@ async function viewWebsites(v){const items=await api('/api/websites');window._si
    alert(r.ssl?'SSL issued for '+r.domain+(r.agent_detail?'\n'+r.agent_detail:''):'SSL not issued for '+r.domain+' (still No)'+(r.agent_detail?'\n'+r.agent_detail:''));go('websites')}
   catch(err){alert(err.message);el.disabled=false}});
  bind('[data-wdel]',async el=>{const i=window._sites[+el.dataset.wdel];
-  if(!confirm('Delete website '+i.domain+'? Its files are kept on disk.'))return;
+  if(!confirm('Delete website '+i.domain+'?\n\nThis removes its Nginx vhost and PHP-FPM pool and the panel record. Its files are kept on disk and its database (if any) is not deleted.'))return;
   try{await api('/api/websites?id='+encodeURIComponent(i.id),'DELETE');go('websites')}
   catch(err){alert(err.message)}})}
 
@@ -109,7 +110,7 @@ async function viewDatabases(v){const items=await api('/api/databases');
    if(!r.provisioned)alert('Database saved as pending (dry-run), not created yet: '+r.name+'\nStatus: '+r.status+(r.agent_detail?'\n'+r.agent_detail:''));
    go('databases')}
   catch(err){alert(err.message);e.target.disabled=false}});
- bind('[data-ddel]',async el=>{if(!confirm('Delete database '+el.dataset.name+' and its user? This cannot be undone.'))return;
+ bind('[data-ddel]',async el=>{if(!confirm('Delete database '+el.dataset.name+' and its user?\n\nAll data in this database will be permanently deleted. This cannot be undone.'))return;
   try{await api('/api/databases?id='+encodeURIComponent(el.dataset.ddel),'DELETE');go('databases')}
   catch(err){alert(err.message)}})}
 
@@ -167,7 +168,7 @@ async function viewFiles(v){const cur=(window._fp||'').replace(/^\//,'');
   catch(e){alert(e.message)}});
  bind('[data-fdel]',async el=>{const i=window._files[+el.dataset.fdel];
   const p=joinPath(cur,i.name);
-  if(!confirm('Delete '+p+'?'))return;
+  if(!confirm('Delete '+(i.dir?'folder ':'file ')+p+'?'+(i.dir?'':'\n\nThis permanently deletes the file.')))return;
   try{await api('/api/files?path='+encodeURIComponent(p),'DELETE');go('files')}
   catch(e){if(i.dir&&confirm(e.message+'\n\nDelete the folder and everything inside it?')){
     try{await api('/api/files?path='+encodeURIComponent(p)+'&recursive=1','DELETE');go('files')}

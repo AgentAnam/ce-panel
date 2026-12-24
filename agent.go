@@ -582,12 +582,19 @@ func (a *Agent) GenerateVhost(domain, root string) (string, error) {
 	return p, nil
 }
 
-// Services reports the status of the known services via systemctl is-active.
+// Services reports the status of the known services via systemctl
+// is-active. Mail/DNS units are listed only as not live: CE Panel
+// provisions no mail or DNS server yet, so postfix/dovecot/bind9 must
+// never look like live, panel-managed services (no status probe, no
+// actions — agentValidService does not allowlist them either).
 func (a *Agent) Services() []Record {
-	names := []string{"nginx", "php-fpm", "mariadb", "mysql", "postfix", "dovecot", "bind9", "ssh", "cron"}
-	out := make([]Record, 0, len(names))
+	names := []string{"nginx", "php-fpm", "mariadb", "mysql", "ssh", "cron"}
+	out := make([]Record, 0, len(names)+3)
 	for _, n := range names {
-		out = append(out, Record{"name": n, "status": serviceStatus(n)})
+		out = append(out, Record{"name": n, "status": serviceStatus(n), "provisioned": true})
+	}
+	for _, n := range []string{"postfix", "dovecot", "bind9"} {
+		out = append(out, Record{"name": n, "status": "not live (not provisioned)", "provisioned": false})
 	}
 	return out
 }

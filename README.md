@@ -19,13 +19,14 @@ Single Go binary, zero dependencies, built for hard limits:
 - **File manager**: browse/edit under `/var/www` (`CE_WWW_DIR`), path
   traversal blocked.
 - **Services**: status and start/stop/restart of Nginx, PHP-FPM, MariaDB and
-  friends, through the agent.
+  friends, through the agent. Mail/DNS units (postfix/dovecot/bind9) are
+  shown as `not live (not provisioned)` with no actions.
 - **Dashboard**: CPU / RAM / disk / load / uptime / panel RSS.
 - **Email accounts and DNS records**: not live today; the UI shows a
-  not-live banner with Add disabled, and the API blocks creation too
-  (`POST /api/emails` and `POST /api/dns` return 501 until real
-  provisioning exists). Pre-existing records still list with status
-  `pending (not live)` and `provisioned: false`, and can be deleted.
+  not-live banner with Add disabled, and the API blocks every method
+  (`/api/emails` and `/api/dns` return 501 for GET/POST/DELETE until
+  real provisioning exists; legacy records are never listed, and any
+  legacy email password is stripped from the store on load).
   There is no mail server or authoritative DNS server yet — do not
   point MX/NS records at CE Panel expecting it to answer. Planned basic
   phase: Cloudflare API DNS mode first (zero extra RAM; own authoritative
@@ -92,8 +93,7 @@ browser ──HTTP──> panel  (cepanel user, CE_BIND:12321, MemoryMax 150M)
 - **Body/record limits**: JSON bodies are capped (16KB auth/setup/
   settings, 64KB ordinary API, 1MB file-write; oversized → 413),
   uploads stay 32MB, agent socket messages 1MB, and record creation
-  caps at 200 websites / 200 databases (Email/DNS legacy lists cap
-  at 500 returned, with `X-Total-Count` when truncated).
+  caps at 200 websites / 200 databases.
 - **Timeouts**: HTTP server read/write/idle timeouts and per-command agent
   exec timeouts, so a hung stack command cannot wedge the panel/agent.
 - **No default password, none in chat/env**: set the `Agent` password in
@@ -178,7 +178,7 @@ targets/typical use on a small site, not guarantees under load.
 | Variable | Default | Used by |
 | --- | --- | --- |
 | `CE_BIND` | `127.0.0.1` | panel bind address (installer + panel); loopback/private/Tailscale only, public/`0.0.0.0` refused |
-| `CE_PORT` | `12321` | panel port |
+| `CE_PORT` | `12321` | initial panel port; seeds stored Settings `panel_port` on first run, stored port wins on restart |
 | `CE_DATA_DIR` | `data` (`/opt/ce-panel/data` installed) | panel store |
 | `CE_ADMIN_PASSWORD` | unset | optional first-run password, 12+ chars; installer wipes it from disk after first run. Prefer first-run setup. |
 | `CE_AGENT_SOCKET` | `/run/ce-panel/agent.sock` | panel ↔ agent Unix socket |
@@ -216,8 +216,8 @@ All `/api/*` routes except setup/login require the session cookie.
 | `/api/websites/ssl` | POST | issue Let's Encrypt certificate for a site via the agent |
 | `/api/files/read`, `/api/files/write`, `/api/files/mkdir`, `/api/files/rename`, `/api/files/upload` | GET/POST | file manager edit/create/rename/upload under `CE_WWW_DIR` |
 | `/api/databases` | GET, POST, DELETE | MariaDB databases/users via the agent |
-| `/api/emails` | GET, POST, DELETE | POST blocked 501 (not live, no mailbox created); GET/DELETE for pre-existing `pending (not live)` records |
-| `/api/dns` | GET, POST, DELETE | POST blocked 501 (not live, no record published); GET/DELETE for pre-existing `pending (not live)` records |
+| `/api/emails` | GET, POST, DELETE | all blocked 501 (not live, no mailbox created, legacy records never listed) |
+| `/api/dns` | GET, POST, DELETE | all blocked 501 (not live, no record published, legacy records never listed) |
 | `/api/files` | GET, POST | file manager under `CE_WWW_DIR` |
 | `/api/services` | GET, POST | service status; start/stop/restart via the agent |
 | `/api/settings` | GET, POST | panel name/port |
@@ -228,7 +228,7 @@ All `/api/*` routes except setup/login require the session cookie.
 - Not yet tested end-to-end on a fresh 1GB VPS; test the stack install,
   first site, database and certificate on a throwaway server before
   trusting it with production sites.
-- Email/DNS creation is blocked today (no mail/DNS server, POST 501); Cloudflare DNS
+- Email/DNS are blocked today (no mail/DNS server, all methods 501); Cloudflare DNS
   mode and light IMAP+POP3 relay mail are planned basic-phase work.
   Panel has no built-in
   TLS — tunnel or private bind only.

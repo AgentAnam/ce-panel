@@ -224,7 +224,14 @@ func loadStore(dir string) *Store {
 		s.Data = map[string][]Record{}
 	}
 	if s.Settings == nil {
-		s.Settings = map[string]any{"panel_name": "CE Panel", "panel_port": 12321}
+		// First run: seed the stored port from CE_PORT (installer) so
+		// the Settings value starts truthful; afterwards the stored
+		// port is what main() listens on (see resolvePanelPort).
+		port := 12321
+		if n, err := strconv.Atoi(os.Getenv("CE_PORT")); err == nil && n >= 1 && n <= 65535 {
+			port = n
+		}
+		s.Settings = map[string]any{"panel_name": "CE Panel", "panel_port": port}
 	}
 	// Legacy normalisation is persisted, not just applied to list
 	// copies: records an older build saved as active/ssl=true for a
@@ -597,6 +604,7 @@ func normaliseProvisioned(coll string, items []Record) []Record {
 		for k, v := range item {
 			cp[k] = v
 		}
+		stripSecretKeys(cp)
 		if !recordApplied(item) {
 			cp["status"] = pendingDryRunStatus
 			cp["applied"] = false
@@ -619,8 +627,8 @@ func normaliseProvisioned(coll string, items []Record) []Record {
 }
 
 // Record caps (1GB profile): creation stops at the cap instead of
-// growing the JSON store without bound. Email/DNS creation is 501
-// today; their caps bound legacy lists returned in one response.
+// growing the JSON store without bound. Email/DNS are 501 today;
+// their caps remain for when provisioning exists.
 const (
 	maxWebsites     = 200
 	maxDatabases    = 200
@@ -642,6 +650,21 @@ func recordCap(coll string) int {
 	return 0
 }
 
+// stripSecretKeys deletes password-like fields from a record copy.
+// Legacy email records could carry a plaintext mailbox password saved
+// by an older build; passwords must never persist in the store or be
+// returned by any GET, so normalisation (persisted on load and on
+// list) removes them wherever they appear.
+func stripSecretKeys(cp Record) {
+	for k := range cp {
+		lk := strings.ToLower(k)
+		if strings.Contains(lk, "password") || strings.Contains(lk, "passwd") ||
+			lk == "pwd" || strings.Contains(lk, "secret") {
+			delete(cp, k)
+		}
+	}
+}
+
 // normaliseRecords returns repaired copies for one collection.
 func normaliseRecords(coll string, items []Record) []Record {
 	if coll == "emails" || coll == "dns" {
@@ -651,6 +674,7 @@ func normaliseRecords(coll string, items []Record) []Record {
 			for k, v := range item {
 				cp[k] = v
 			}
+			stripSecretKeys(cp)
 			cp["status"] = notLiveStatus
 			cp["provisioned"] = false
 			out[i] = cp
@@ -1296,43 +1320,22 @@ func (a *App) services(w http.ResponseWriter, r *http.Request) {
 
 // ---- Generic CRUD (emails, dns) -----------------------------------------
 //
-// Creation is blocked (501) until real provisioning exists: there is
-// no mail server to create a mailbox on and no DNS service to publish
-// a record to, so accepting a record would only pretend. GET still
-// lists pre-existing records (normalised to notLiveStatus, never
-// "active") and DELETE still removes them.
+// Email/DNS are not live: there is no mail server to create a mailbox
+// on and no DNS service to publish a record to. Every method returns
+// 501 after auth (settled API decision) — including GET and DELETE —
+// so legacy records are never listed (a legacy email record could
+// carry a plaintext password; normalisation strips it from the store
+// on load) and nothing pretends to be provisioned.
 
 func (a *App) crud(coll string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case "GET":
-			a.listRecords(w, coll)
-		case "POST":
-			msg := "email creation is not live yet: no mail server is provisioned, so no mailbox was created"
-			if coll == "dns" {
-				msg = "DNS creation is not live yet: no DNS service is provisioned, so no record was published"
-			}
-			jsonOut(w, 501, map[string]any{
-				"error": msg, "status": notLiveStatus, "provisioned": false,
-			})
-		case "DELETE":
-			id := r.URL.Query().Get("id")
-			a.s.mu.Lock()
-			defer a.s.mu.Unlock()
-			oldItems, oldAudit := a.snapshot(coll)
-			if !a.removeRecord(coll, id) {
-				errOut(w, 404, "not found")
-				return
-			}
-			a.s.audit("delete_"+coll, id)
-			if !a.persist(w) {
-				a.restore(coll, oldItems, oldAudit)
-				return
-			}
-			jsonOut(w, 200, map[string]string{"ok": "deleted"})
-		default:
-			errOut(w, 405, "method not allowed")
+		msg := "email is not live yet: no mail server is provisioned, so no mailbox was created"
+		if coll == "dns" {
+			msg = "DNS is not live yet: no DNS service is provisioned, so no record was published"
 		}
+		jsonOut(w, 501, map[string]any{
+			"error": msg, "status": notLiveStatus, "provisioned": false,
+		})
 	}
 }
 
@@ -1792,8 +1795,18 @@ func (a *App) settings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for k, v := range in {
-			if k == "panel_name" || k == "panel_port" {
-				a.s.Settings[k] = v
+			switch k {
+			case "panel_name":
+				if name, ok := v.(string); ok {
+					a.s.Settings[k] = name
+				}
+			case "panel_port":
+				n, ok := validPanelPort(v)
+				if !ok {
+					errOut(w, 400, "panel_port must be a whole number 1-65535")
+					return
+				}
+				a.s.Settings[k] = n
 			}
 		}
 		a.s.audit("settings", "panel settings updated")
@@ -1879,6 +1892,54 @@ func validateBind(bind string) error {
 	return fmt.Errorf("refusing public CE_BIND=%s: panel login is plain HTTP; use 127.0.0.1, a private/Tailscale IP, or a TLS reverse proxy on loopback", bind)
 }
 
+// validPanelPort accepts a stored/settings port as int, float64
+// (JSON), json.Number or numeric string, whole and in range.
+func validPanelPort(v any) (int, bool) {
+	var n int
+	switch t := v.(type) {
+	case int:
+		n = t
+	case float64:
+		if t != float64(int(t)) {
+			return 0, false
+		}
+		n = int(t)
+	case json.Number:
+		i, err := t.Int64()
+		if err != nil {
+			return 0, false
+		}
+		n = int(i)
+	case string:
+		i, err := strconv.Atoi(strings.TrimSpace(t))
+		if err != nil {
+			return 0, false
+		}
+		n = i
+	default:
+		return 0, false
+	}
+	if n < 1 || n > 65535 {
+		return 0, false
+	}
+	return n, true
+}
+
+// resolvePanelPort is the port main() listens on: the stored
+// Settings panel_port wins (the UI promises "applies on restart", and
+// the installer seeds it from CE_PORT on first run), then CE_PORT,
+// then the default 12321. An invalid stored value falls back instead
+// of bricking startup.
+func resolvePanelPort(settings map[string]any, env string) string {
+	if n, ok := validPanelPort(settings["panel_port"]); ok {
+		return strconv.Itoa(n)
+	}
+	if n, err := strconv.Atoi(env); err == nil && n >= 1 && n <= 65535 {
+		return strconv.Itoa(n)
+	}
+	return "12321"
+}
+
 func main() {
 	// Root agent mode: `ce-panel agent` runs the privileged agent
 	// (agent.go) instead of the web panel.
@@ -1895,13 +1956,7 @@ func main() {
 		dataDir = "data"
 	}
 	a := newApp(dataDir)
-	port := os.Getenv("CE_PORT")
-	if port == "" {
-		port = "12321"
-	}
-	if _, err := strconv.Atoi(port); err != nil {
-		log.Fatal("bad CE_PORT")
-	}
+	port := resolvePanelPort(a.s.Settings, os.Getenv("CE_PORT"))
 	bind := os.Getenv("CE_BIND")
 	if bind == "" {
 		bind = "127.0.0.1"

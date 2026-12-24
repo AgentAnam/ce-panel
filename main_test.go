@@ -345,16 +345,16 @@ func TestPanelFlow(t *testing.T) {
 	wantStatus(t, code, 404, "website delete again", body)
 }
 
-// Email/DNS creation is blocked until real provisioning exists: POST
-// must return 501 with a not-live error and store nothing. Listing
-// must normalise any pre-existing "active" record to notLiveStatus,
-// and DELETE must still remove such records.
+// Email/DNS are not live until real provisioning exists: POST, GET
+// and DELETE all return 501 with a not-live error and store/list
+// nothing, so legacy records (and any legacy email password) are
+// never returned.
 func TestEmailDNSRecordsNeverActive(t *testing.T) {
 	t.Setenv("CE_ADMIN_PASSWORD", "")
 	app := newApp(t.TempDir())
 	// Seed pre-existing records as an older build left them: "active".
 	app.s.Data["emails"] = []Record{
-		{"id": "seed-email", "address": "old@example.com", "status": "active"},
+		{"id": "seed-email", "address": "old@example.com", "status": "active", "password": "legacy-plain-secret"},
 	}
 	app.s.Data["dns"] = []Record{
 		{"id": "seed-dns", "name": "www", "type": "A", "value": "192.0.2.1", "status": "active"},
@@ -381,21 +381,16 @@ func TestEmailDNSRecordsNeverActive(t *testing.T) {
 			t.Fatalf("%s create error/status/provisioned = %v/%v/%v, want not-live error, %q, false",
 				tc.path, body["error"], body["status"], body["provisioned"], notLiveStatus)
 		}
-		// Only the seeded record is listed, normalised to not-live;
-		// the blocked POST stored nothing.
-		code, items := c.doList("GET", tc.path)
-		wantStatus(t, code, 200, "list "+tc.path, items)
-		if len(items) != 1 || items[0]["id"] != tc.seedID ||
-			items[0]["status"] != notLiveStatus || items[0]["provisioned"] != false {
-			t.Fatalf("%s list = %v, want only seeded %q record", tc.path, items, notLiveStatus)
-		}
-		// DELETE of the existing pending record still works.
-		code, body = c.do("DELETE", tc.path+"?id="+tc.seedID, nil)
-		wantStatus(t, code, 200, "delete seeded "+tc.path, body)
-		code, items = c.doList("GET", tc.path)
-		wantStatus(t, code, 200, "list after delete "+tc.path, items)
-		if len(items) != 0 {
-			t.Fatalf("%s list after delete = %v, want empty", tc.path, items)
+		// GET and DELETE are 501 too (settled decision): legacy
+		// records are never listed, so a legacy email password can
+		// never be returned.
+		for _, method := range []string{"GET", "DELETE"} {
+			code, body = c.do(method, tc.path+"?id="+tc.seedID, nil)
+			wantStatus(t, code, 501, method+" blocked "+tc.path, body)
+			if body["status"] != notLiveStatus || body["provisioned"] != false {
+				t.Fatalf("%s %s status/provisioned = %v/%v, want %q/false",
+					method, tc.path, body["status"], body["provisioned"], notLiveStatus)
+			}
 		}
 	}
 }
@@ -699,7 +694,7 @@ func TestLegacyNormalisationPersistedOnLoad(t *testing.T) {
 			"websites": []map[string]any{{"id": "w1", "domain": "example.com",
 				"ssl": true, "status": "active",
 				"agent_detail": "agent socket not present; dry-run only, no changes applied"}},
-			"emails": []map[string]any{{"id": "e1", "address": "old@example.com", "status": "active"}},
+			"emails": []map[string]any{{"id": "e1", "address": "old@example.com", "status": "active", "password": "legacy-plain-secret", "passwd": "x"}},
 			"dns":    []map[string]any{{"id": "d1", "name": "www", "type": "A", "value": "192.0.2.1", "status": "active"}},
 		},
 		"audit": []any{},
@@ -729,10 +724,16 @@ func TestLegacyNormalisationPersistedOnLoad(t *testing.T) {
 			t.Fatalf("persisted legacy %s = %v, want %q, provisioned=false", coll, r, notLiveStatus)
 		}
 	}
+	if _, ok := store.Data["emails"][0]["password"]; ok {
+		t.Fatalf("legacy email password persisted: %v", store.Data["emails"][0])
+	}
+	if strings.Contains(string(out), "legacy-plain-secret") {
+		t.Fatal("legacy email password still in store.json")
+	}
 }
 
-// DNS legacy list is capped with total-count headers; website
-// creation stops at its cap before any agent work.
+// DNS GET is 501 (not live); website creation stops at its cap
+// before any agent work.
 func TestRecordCaps(t *testing.T) {
 	t.Setenv("CE_ADMIN_PASSWORD", "")
 	app := newApp(t.TempDir())
@@ -751,23 +752,29 @@ func TestRecordCaps(t *testing.T) {
 		"User": "Agent", "Password": "correct-horse-battery", "Confirm": "correct-horse-battery"})
 	wantStatus(t, code, 201, "setup", body)
 
-	req, _ := http.NewRequest("GET", srv.URL+"/api/dns", nil)
-	resp, err := c.hc.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var items []map[string]any
-	json.NewDecoder(resp.Body).Decode(&items)
-	resp.Body.Close()
-	if len(items) != maxDNSRecords ||
-		resp.Header.Get("X-Total-Count") != fmt.Sprint(maxDNSRecords+5) {
-		t.Fatalf("dns list len=%d total=%q, want cap %d with total header",
-			len(items), resp.Header.Get("X-Total-Count"), maxDNSRecords)
-	}
-	// Seeded DNS repair was persisted by the list, too.
-	if app.s.Data["dns"][0]["status"] != notLiveStatus {
-		t.Fatalf("dns record in store = %v, want persisted %q", app.s.Data["dns"][0], notLiveStatus)
-	}
+	// DNS GET is 501 (not live), however many legacy records exist.
+	code, body = c.do("GET", "/api/dns", nil)
+	wantStatus(t, code, 501, "dns GET not live", body)
 	code, body = c.do("POST", "/api/websites", map[string]any{"domain": "one-more.example.com"})
 	wantStatus(t, code, 409, "website cap", body)
+}
+
+func TestResolvePanelPortStoredWins(t *testing.T) {
+	cases := []struct {
+		settings map[string]any
+		env      string
+		want     string
+	}{
+		{map[string]any{"panel_port": float64(23456)}, "12321", "23456"},
+		{map[string]any{"panel_port": 23456}, "", "23456"},
+		{map[string]any{}, "23456", "23456"},
+		{map[string]any{}, "", "12321"},
+		{map[string]any{"panel_port": float64(70000)}, "23456", "23456"},
+		{map[string]any{"panel_port": "bad"}, "bad", "12321"},
+	}
+	for _, tc := range cases {
+		if got := resolvePanelPort(tc.settings, tc.env); got != tc.want {
+			t.Errorf("resolvePanelPort(%v, %q) = %s, want %s", tc.settings, tc.env, got, tc.want)
+		}
+	}
 }

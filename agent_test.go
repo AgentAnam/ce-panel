@@ -309,8 +309,16 @@ func TestInvalidRequestsRejected(t *testing.T) {
 		t.Fatalf("service.status: %+v", resp)
 	}
 	for _, s := range resp.Services {
-		if s["status"] != "active" {
-			t.Errorf("service %v status = %v, want active (fake systemctl)", s["name"], s["status"])
+		switch s["name"] {
+		case "postfix", "dovecot", "bind9":
+			// Mail/DNS are not provisioned: never look live.
+			if s["status"] != "not live (not provisioned)" || s["provisioned"] != false {
+				t.Errorf("service %v = %v, want not live, provisioned=false", s["name"], s)
+			}
+		default:
+			if s["status"] != "active" {
+				t.Errorf("service %v status = %v, want active (fake systemctl)", s["name"], s["status"])
+			}
 		}
 	}
 }

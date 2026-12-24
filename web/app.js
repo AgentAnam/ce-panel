@@ -30,11 +30,11 @@ async function go(k){$('#title').textContent=pages[k];document.querySelectorAll(
   else if(k=='databases')await viewDatabases(v);
   else if(k=='files')await viewFiles(v);
   else if(k=='services')await viewServices(v);
-  else if(fields[k]){const items=await api('/api/'+k);
+  else if(fields[k]){const items=[];/* Email/DNS API is 501 (not live): never list legacy records */
    const what=k=='emails'?'Email':'DNS';
    const detail=k=='emails'
-    ?'No mailbox is created and mail is not live yet. Existing records below are not live mailboxes.'
-    :'No DNS record is published and DNS is not live yet. Existing records below are not served to the internet.';
+    ?'No mailbox is created and mail is not live yet.'
+    :'No DNS record is published and DNS is not live yet.';
    v.innerHTML=`<div class="panel">
    <div class="notice" role="note"><b>Not live yet — records only.</b>
    ${what} provisioning is not available in CE Panel yet, so adding is disabled.
@@ -118,8 +118,8 @@ async function viewDatabases(v){const items=await api('/api/databases');
 async function viewServices(v){const s=await api('/api/services');window._svcs=s;
  v.innerHTML='<div class="panel"><table><tr><th>Service</th><th>Status</th><th></th></tr>'+
   s.map((x,n)=>`<tr><td data-label="Service">${esc(x.name)}</td><td data-label="Status">${esc(x.status)}</td>
-   <td class="actions"><button class="small" data-op="restart" data-n="${n}">Restart</button>
-   <button class="small" data-op="reload" data-n="${n}">Reload</button></td></tr>`).join('')+
+   <td class="actions">${x.provisioned===false?'<span class="muted">not live</span>':`<button class="small" data-op="restart" data-n="${n}">Restart</button>
+   <button class="small" data-op="reload" data-n="${n}">Reload</button>`}</td></tr>`).join('')+
   '</table></div>';
  bind('[data-op]',async el=>{const name=window._svcs[+el.dataset.n].name,op=el.dataset.op;
   if(!confirm(op+' '+name+'?'))return;el.disabled=true;

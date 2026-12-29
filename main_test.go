@@ -109,28 +109,39 @@ func TestPanelFlow(t *testing.T) {
 	code, body := anon.do("POST", "/api/websites/ssl", map[string]any{"id": "x", "email": "a@example.com"})
 	wantStatus(t, code, 401, "anon POST ssl", body)
 
-	// First-run setup: Agent username, 12+ password, auto-login.
+	// First-run setup: chosen username, 12+ password, auto-login.
 	code, body = c.do("GET", "/api/setup", nil)
 	wantStatus(t, code, 200, "setup status", body)
-	if body["setup_required"] != true || body["user"] != "Agent" {
-		t.Fatalf("setup status = %v, want setup_required=true user=Agent", body)
+	if body["setup_required"] != true || body["user"] != "" {
+		t.Fatalf("setup status = %v, want setup_required=true user empty", body)
 	}
-	code, body = c.do("POST", "/api/setup", map[string]any{
-		"User": "Agent", "Password": "short", "Confirm": "short"})
-	wantStatus(t, code, 400, "setup short password", body)
 	const adminPw = "correct-horse-battery"
-	code, body = c.do("POST", "/api/setup", map[string]any{
-		"User": "Agent", "Password": adminPw, "Confirm": adminPw})
-	wantStatus(t, code, 201, "setup", body)
-	code, body = c.do("GET", "/api/setup", nil)
-	if body["setup_required"] != false {
-		t.Fatalf("after setup, setup_required = %v", body)
+	for _, badUser := range []string{"", "   ", "bad user", "bad/user", "bad@user", strings.Repeat("a", 65)} {
+		code, body = c.do("POST", "/api/setup", map[string]any{
+			"User": badUser, "Password": adminPw, "Confirm": adminPw})
+		wantStatus(t, code, 400, "setup invalid username "+badUser, body)
 	}
-	// Login with a fresh client: wrong password rejected, right one works.
+	code, body = c.do("POST", "/api/setup", map[string]any{
+		"User": "AgentAnam", "Password": "short", "Confirm": "short"})
+	wantStatus(t, code, 400, "setup short password", body)
+	code, body = c.do("POST", "/api/setup", map[string]any{
+		"User": "  AgentAnam  ", "Password": adminPw, "Confirm": adminPw})
+	wantStatus(t, code, 201, "setup", body)
+	if body["user"] != "AgentAnam" {
+		t.Fatalf("setup user = %v, want trimmed AgentAnam", body)
+	}
+	code, body = c.do("GET", "/api/setup", nil)
+	if body["setup_required"] != false || body["user"] != "AgentAnam" {
+		t.Fatalf("after setup = %v, want setup_required=false user=AgentAnam", body)
+	}
+	// Login with a fresh client: wrong password and old fixed username
+	// rejected, chosen username with the right password works.
 	c2 := newTestClient(t, srv.URL)
-	code, body = c2.do("POST", "/api/login", map[string]any{"User": "Agent", "Password": "wrong-password-1"})
+	code, body = c2.do("POST", "/api/login", map[string]any{"User": "AgentAnam", "Password": "wrong-password-1"})
 	wantStatus(t, code, 401, "login wrong password", body)
 	code, body = c2.do("POST", "/api/login", map[string]any{"User": "Agent", "Password": adminPw})
+	wantStatus(t, code, 401, "login old fixed username", body)
+	code, body = c2.do("POST", "/api/login", map[string]any{"User": "AgentAnam", "Password": adminPw})
 	wantStatus(t, code, 200, "login", body)
 
 	// Websites: validation, create (dry-run agent), duplicate, SSL, delete.

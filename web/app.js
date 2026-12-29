@@ -6,13 +6,14 @@ function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&l
 async function api(p,m='GET',b){const r=await fetch(p,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}
 function togglePw(show){['#p','#sp1','#sp2'].forEach(s=>{const el=$(s);if(el)el.type=show?'text':'password'})}
 async function login(){$('#err').textContent='';try{await api('/api/login','POST',{User:$('#u').value.trim(),Password:$('#p').value});$('#p').value='';show()}catch(e){$('#err').textContent=e.message==='invalid credentials'?'Wrong username or password. Clear the password box and type it manually, or use Show password to check.':e.message}}
-async function setup(){const p1=$('#sp1').value,p2=$('#sp2').value;
+async function setup(){const user=$('#su').value.trim(),p1=$('#sp1').value,p2=$('#sp2').value;
+ if(!/^[A-Za-z0-9._-]{1,64}$/.test(user)){$('#err').textContent='Username must be 1-64 characters: letters, digits, dot, underscore or hyphen';return}
  if(p1.length<12){$('#err').textContent='Password must be 12+ characters';return}
  if(p1!==p2){$('#err').textContent='Passwords do not match';return}
- try{await api('/api/setup','POST',{User:'Agent',Password:p1,Confirm:p2});
+ try{await api('/api/setup','POST',{User:user,Password:p1,Confirm:p2});
   $('#sp1').value='';$('#sp2').value='';$('#p').value='';show()}catch(e){$('#err').textContent=e.message}}
 async function checkSetup(){try{const s=await api('/api/setup');
- if(s.setup_required){$('#loginform').classList.add('hidden');$('#setupform').classList.remove('hidden')}}catch(e){}}
+ if(s.setup_required){$('#loginform').classList.add('hidden');$('#setupform').classList.remove('hidden')}else if(s.user){$('#u').value=s.user}}catch(e){}}
 async function logout(){await api('/api/logout','POST');location.reload()}
 function show(){const sl=$('.slogo');if(sl&&!sl.src)sl.src=$('.logo').src;$('#login').classList.add('hidden');$('#app').classList.remove('hidden');
  $('#nav').innerHTML=Object.entries(pages).map(([k,v])=>`<button data-k="${k}" onclick="go('${k}')">${v}</button>`).join('');go('dashboard')}

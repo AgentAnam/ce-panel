@@ -33,9 +33,10 @@ Single Go binary, zero dependencies, built for hard limits:
   DNS later as an option) and light mail with IMAP + POP3, webmail later,
   light antispam, no ClamAV in the 1GB profile, sending via a relay
   (provider/cost chosen by the operator before install).
-- **First-run setup + login**: no default password. Username is `Agent`;
-  you set a 12+ character password in the setup screen on the server
-  (`GET/POST /api/setup`, 409 once `Agent` exists). Passwords are hashed
+- **First-run setup + login**: no default password. You choose the admin username
+  (1-64 characters: letters, digits, dot, underscore or hyphen) and set
+  a 12+ character password in the setup screen on the server
+  (`GET/POST /api/setup`, 409 once an admin exists). Passwords are hashed
   with PBKDF2-HMAC-SHA256, 600,000 iterations, per-password salt,
   constant-time compare; older hashes are transparently rehashed on
   login. Login throttling locks an IP+username for 5 minutes after
@@ -96,7 +97,7 @@ browser ──HTTP──> panel  (cepanel user, CE_BIND:12321, MemoryMax 150M)
   caps at 200 websites / 200 databases.
 - **Timeouts**: HTTP server read/write/idle timeouts and per-command agent
   exec timeouts, so a hung stack command cannot wedge the panel/agent.
-- **No default password, none in chat/env**: set the `Agent` password in
+- **No default password, none in chat/env**: choose the admin username and set its password in
   first-run setup on the server. The optional `CE_ADMIN_PASSWORD` install
   path is wiped from disk by the installer after first run; only the hash
   is stored. Updates back up `store.json` first and restore it if the
@@ -123,7 +124,7 @@ Then tunnel in and open the panel:
 
 ```bash
 ssh -L 12321:127.0.0.1:12321 user@host
-# open http://localhost:12321 — first run: set the Agent password (12+)
+# open http://localhost:12321 — first run: choose the admin username and set its password (12+)
 ```
 
 What the installer does:
@@ -153,7 +154,7 @@ What the installer does:
     enables `certbot.timer` for renewal when present.
 - Update safety: existing `store.json` is backed up before anything
   changes, the env password (if given) is wiped after first run, and if an
-  update ever lost the existing `Agent` admin the backup is restored and
+  update ever lost the existing admin the backup is restored and
   the installer fails loudly instead of resetting setup.
 - Prints the panel URL/bind, agent socket, stack status and next steps.
 
@@ -214,7 +215,7 @@ characters on setup/login; audit entries are sanitised and truncated.
 
 | Route | Methods | Purpose |
 | --- | --- | --- |
-| `/api/setup` | GET, POST | first-run `Agent` password setup (409 once set) |
+| `/api/setup` | GET, POST | first-run admin username/password setup (409 once set) |
 | `/api/login` | POST | login |
 | `/api/logout` | POST | logout |
 | `/api/stats` | GET | CPU / RAM / disk / load / uptime / panel RSS |
@@ -240,7 +241,7 @@ characters on setup/login; audit entries are sanitised and truncated.
   TLS — tunnel, loopback or Tailscale bind only.
 - Password hashing is PBKDF2-HMAC-SHA256 at 600,000 iterations with login
   throttling. CSRF tokens and 2FA are still TODO before any wider than
-  loopback/Tailscale exposure. Single admin (`Agent`), no multi-user yet.
+  loopback/Tailscale exposure. Single admin with a chosen username, no multi-user yet.
 - JSON file store (zero dependencies, offline-friendly); SQLite migration
   is a later step if record counts grow.
 - PHP version is whatever the distro `php-fpm` package provides; one

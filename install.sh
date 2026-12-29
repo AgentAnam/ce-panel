@@ -5,7 +5,7 @@
 #   agent  /opt/ce-panel/ce-panel agent  as root, Unix socket
 #          /run/ce-panel/agent.sock (typed actions only, no shell)
 # Admin password: by default set it yourself in the first-run setup screen
-# on the server (username Agent, 12+ chars) — it never goes via env or chat.
+# on the server (choose the admin username, 12+ char password) — never via chat.
 # Optional env path still works:
 #   CE_ADMIN_PASSWORD='...' sudo -E ./install.sh
 # Bind address: CE_BIND, default 127.0.0.1 (localhost only). Reach it through
@@ -66,9 +66,12 @@ fi
 # touching anything, and remember whether an admin already exists so the
 # end of this script can verify the update preserved it. Never delete data.
 store=/opt/ce-panel/data/store.json
+has_admin() {
+  [ -f "$1" ] && grep -A3 '"admin"' "$1" | grep -q '"user": "[A-Za-z0-9._-]'
+}
 had_admin=0
 backup=""
-if [ -f "$store" ] && grep -q '"user": "Agent"' "$store"; then
+if has_admin "$store"; then
   had_admin=1
   backup="$store.bak-$(date +%Y%m%d%H%M%S)"
   cp -a "$store" "$backup"
@@ -324,7 +327,7 @@ systemctl restart ce-panel
 systemctl is-active --quiet ce-panel || { echo "CE Panel failed to restart; check: journalctl -u ce-panel"; exit 1; }
 # An update must never lose the existing admin. If it somehow did, restore
 # the pre-update store and fail loudly instead of silently resetting setup.
-if [ "$had_admin" = 1 ] && ! grep -q '"user": "Agent"' "$store"; then
+if [ "$had_admin" = 1 ] && ! has_admin "$store"; then
   echo "ERROR: update lost the existing admin; restoring $backup"
   systemctl stop ce-panel
   cp -a "$backup" "$store"
@@ -355,12 +358,12 @@ else
   echo "Stack:  not installed (panel-only). Websites/databases/SSL need the stack:"
   echo "        CE_INSTALL_STACK=1 sudo -E ./install.sh"
 fi
-if grep -q '"user": "Agent"' /opt/ce-panel/data/store.json; then
-  echo "Admin password stored only as a hash. Login user: Agent"
+if has_admin /opt/ce-panel/data/store.json; then
+  echo "Admin password stored only as a hash. Log in with your chosen admin username."
 else
-  echo "First-run setup: open the panel and set the Agent password yourself (12+ characters)."
+  echo "First-run setup: open the panel, choose your admin username and set its password yourself (12+ characters)."
 fi
 echo "Next steps:"
 echo "  1. Tunnel example: ssh -L $port:127.0.0.1:$port user@host, then http://localhost:$port"
-echo "  2. Log in as Agent, add a website (Nginx vhost + PHP-FPM pool), then a database and Let's Encrypt SSL."
+echo "  2. Log in as your admin user, add a website (Nginx vhost + PHP-FPM pool), then a database and Let's Encrypt SSL."
 echo "  3. Point DNS at this server before requesting SSL; certbot.timer handles renewal."

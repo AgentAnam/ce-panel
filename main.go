@@ -748,15 +748,35 @@ func (a *App) listRecords(w http.ResponseWriter, coll string) {
 	jsonOut(w, 200, items)
 }
 
+// validSetupUsername reports whether a first-run username is safe to
+// store and use as the single admin login: 1-64 characters after
+// trimming, letters/digits plus dot, underscore and hyphen only.
+func validSetupUsername(user string) bool {
+	if len(user) < 1 || len(user) > 64 {
+		return false
+	}
+	for _, c := range user {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.' || c == '_' || c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // setup handles first-run admin creation. GET reports whether setup is
-// required; POST creates the admin (username fixed to "Agent") with a
-// 12+ character password entered twice. Once an admin exists, POST is 409.
+// required and the stored username (empty before setup); POST creates
+// the admin with the chosen username and a 12+ character password
+// entered twice. Once an admin exists, POST is 409.
 func (a *App) setup(w http.ResponseWriter, r *http.Request) {
 	a.s.mu.Lock()
-	exists := a.s.Admin.User != ""
+	storedUser := a.s.Admin.User
+	exists := storedUser != ""
 	a.s.mu.Unlock()
 	if r.Method == "GET" {
-		jsonOut(w, 200, map[string]any{"setup_required": !exists, "user": "Agent"})
+		jsonOut(w, 200, map[string]any{"setup_required": !exists, "user": storedUser})
 		return
 	}
 	if r.Method != "POST" {
@@ -771,12 +791,13 @@ func (a *App) setup(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONLimit(w, r, &in, maxAuthJSONBytes) {
 		return
 	}
-	if len(in.User) > 64 || len(in.Password) > 256 || len(in.Confirm) > 256 {
-		errOut(w, 400, "username or password too long")
+	if len(in.Password) > 256 || len(in.Confirm) > 256 {
+		errOut(w, 400, "password too long")
 		return
 	}
-	if in.User != "" && in.User != "Agent" {
-		errOut(w, 400, "username is fixed to Agent")
+	user := strings.TrimSpace(in.User)
+	if !validSetupUsername(user) {
+		errOut(w, 400, "username must be 1-64 characters: letters, digits, dot, underscore or hyphen")
 		return
 	}
 	if len(in.Password) < 12 {
@@ -797,9 +818,9 @@ func (a *App) setup(w http.ResponseWriter, r *http.Request) {
 		errOut(w, 409, "admin already set up")
 		return
 	}
-	a.s.Admin.User = "Agent"
+	a.s.Admin.User = user
 	a.s.Admin.Salt, a.s.Admin.Hash = salt, hash
-	a.s.audit("setup", "admin created")
+	a.s.audit("setup", "admin created: "+user)
 	if !a.persist(w) {
 		a.s.Admin.User, a.s.Admin.Salt, a.s.Admin.Hash = "", "", ""
 		return
@@ -810,7 +831,7 @@ func (a *App) setup(w http.ResponseWriter, r *http.Request) {
 	tok := randHex(32)
 	a.s.sessions[tok] = time.Now().Add(12 * time.Hour)
 	http.SetCookie(w, &http.Cookie{Name: "ce_session", Value: tok, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 43200})
-	jsonOut(w, 201, map[string]string{"ok": "Agent created and logged in", "user": "Agent"})
+	jsonOut(w, 201, map[string]string{"ok": "admin created and logged in", "user": user})
 }
 
 func (a *App) login(w http.ResponseWriter, r *http.Request) {
@@ -1998,7 +2019,7 @@ func main() {
 		log.Fatal(err)
 	}
 	if a.s.Admin.User == "" {
-		log.Printf("first-run setup required: open the panel and set the Agent password (12+ characters)")
+		log.Printf("first-run setup required: open the panel and set the admin username and password (12+ characters)")
 	}
 	log.Printf("CE Panel %s by codEEnum listening on %s:%s (data=%s, www=%s)", version, bind, port, dataDir, a.wwwRoot())
 	srv := &http.Server{

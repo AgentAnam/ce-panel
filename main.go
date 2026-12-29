@@ -275,7 +275,26 @@ func (s *Store) save() error {
 	}
 	return os.Rename(tmp, s.path)
 }
+
+// sanitiseAuditText strips control characters (log/audit injection
+// via crafted usernames or error strings) and caps length.
+func sanitiseAuditText(v string, max int) string {
+	v = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, v)
+	v = strings.TrimSpace(v)
+	if len([]rune(v)) > max {
+		v = string([]rune(v)[:max]) + "..."
+	}
+	return v
+}
+
 func (s *Store) audit(action, detail string) {
+	action = sanitiseAuditText(action, 64)
+	detail = sanitiseAuditText(detail, 300)
 	s.Audit = append([]Record{{"time": time.Now().Format(time.RFC3339), "action": action, "detail": detail}}, s.Audit...)
 	if len(s.Audit) > 200 {
 		s.Audit = s.Audit[:200]
@@ -293,6 +312,7 @@ type App struct {
 	// Login throttling state (in-memory; a restart clears lockouts).
 	failMu     sync.Mutex
 	loginFails map[string]*loginAttempt
+	idem       *idempotencyStore
 }
 
 type loginAttempt struct {
@@ -751,6 +771,10 @@ func (a *App) setup(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONLimit(w, r, &in, maxAuthJSONBytes) {
 		return
 	}
+	if len(in.User) > 64 || len(in.Password) > 256 || len(in.Confirm) > 256 {
+		errOut(w, 400, "username or password too long")
+		return
+	}
 	if in.User != "" && in.User != "Agent" {
 		errOut(w, 400, "username is fixed to Agent")
 		return
@@ -801,6 +825,10 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	}
 	var in struct{ User, Password string }
 	if !decodeJSONLimit(w, r, &in, maxAuthJSONBytes) {
+		return
+	}
+	if len(in.User) > 64 || len(in.Password) > 256 {
+		errOut(w, 400, "username or password too long")
 		return
 	}
 	// Serialise attempts (throttle stays exact), but never hold the
@@ -1862,34 +1890,39 @@ func (a *App) handler() http.Handler {
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		files.ServeHTTP(w, r)
 	}))
-	return gzipHandler(mux)
+	return gzipHandler(a.idempotency(mux))
 }
 
-// validateBind refuses public/all-interface binds. Login is plain
-// HTTP with no panel TLS yet, so CE_BIND must be loopback, a private
-// LAN address, a Tailscale/CGNAT address (100.64.0.0/10), an IPv6
-// ULA/link-local address, or "localhost". 0.0.0.0, ::, public IPs
-// and hostnames (which could resolve public) are refused outright —
-// put a TLS reverse proxy on loopback if public access is ever needed.
+// validateBind refuses every bind except loopback and Tailscale
+// (check-3, 2026-12-29). Login is plain HTTP with no panel TLS yet,
+// so a private LAN address is no longer accepted either: anyone on
+// the LAN could reach the login page. Allowed: "localhost",
+// loopback IPs, Tailscale CGNAT 100.64.0.0/10, and the Tailscale
+// IPv6 ULA range fd7a:115c:a1e0::/48. 0.0.0.0, ::, LAN, link-local,
+// public IPs and hostnames are refused outright — put a TLS reverse
+// proxy on loopback if public access is ever needed.
 func validateBind(bind string) error {
 	if bind == "localhost" {
 		return nil
 	}
 	ip := net.ParseIP(bind)
 	if ip == nil {
-		return fmt.Errorf("bad CE_BIND %q: use 127.0.0.1, a private/Tailscale IP, or localhost (hostnames and public binds are refused; panel login is plain HTTP)", bind)
+		return fmt.Errorf("bad CE_BIND %q: use 127.0.0.1, a Tailscale IP, or localhost (hostnames and public/LAN binds are refused; panel login is plain HTTP)", bind)
 	}
-	if ip.IsUnspecified() || ip.IsMulticast() {
-		return fmt.Errorf("refusing CE_BIND=%s: all-interface/multicast bind would expose the plain-HTTP panel; use 127.0.0.1 or a private/Tailscale IP", bind)
-	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+	if ip.IsLoopback() {
 		return nil
 	}
-	// Tailscale uses CGNAT 100.64.0.0/10, which IsPrivate excludes.
+	// Tailscale IPv4 uses CGNAT 100.64.0.0/10.
 	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
 		return nil
 	}
-	return fmt.Errorf("refusing public CE_BIND=%s: panel login is plain HTTP; use 127.0.0.1, a private/Tailscale IP, or a TLS reverse proxy on loopback", bind)
+	// Tailscale IPv6 uses fd7a:115c:a1e0::/48.
+	if ip16 := ip.To16(); ip16 != nil && ip.To4() == nil &&
+		ip16[0] == 0xfd && ip16[1] == 0x7a && ip16[2] == 0x11 &&
+		ip16[3] == 0x5c && ip16[4] == 0xa1 && ip16[5] == 0xe0 {
+		return nil
+	}
+	return fmt.Errorf("refusing CE_BIND=%s: panel login is plain HTTP; use 127.0.0.1, a Tailscale IP, or a TLS reverse proxy on loopback", bind)
 }
 
 // validPanelPort accepts a stored/settings port as int, float64

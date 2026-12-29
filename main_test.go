@@ -603,17 +603,17 @@ func TestConcurrentLegacyLogins(t *testing.T) {
 	}
 }
 
-// CE_BIND: public/all-interface/hostname refused; loopback, private,
-// Tailscale CGNAT and IPv6 ULA/link-local allowed.
+// CE_BIND (check-3): only loopback and Tailscale allowed; LAN,
+// link-local, public, all-interface and hostname binds refused.
 func TestValidateBind(t *testing.T) {
-	for _, ok := range []string{"127.0.0.1", "localhost", "10.0.0.5",
-		"172.16.0.5", "172.31.255.1", "192.168.1.5", "100.64.0.1",
-		"100.64.1.1", "100.127.255.1", "::1", "fd00::1", "fe80::1"} {
+	for _, ok := range []string{"127.0.0.1", "localhost", "100.64.0.1",
+		"100.64.1.1", "100.127.255.1", "::1", "fd7a:115c:a1e0::1"} {
 		if err := validateBind(ok); err != nil {
 			t.Fatalf("validateBind(%q) refused: %v", ok, err)
 		}
 	}
 	for _, bad := range []string{"0.0.0.0", "::", "8.8.8.8", "203.0.113.7",
+		"10.0.0.5", "172.16.0.5", "192.168.1.5", "fd00::1", "fe80::1",
 		"100.63.0.1", "100.128.0.1", "172.32.0.1", "example.com",
 		"panel.example.com", "", "999.1.1.1", "224.0.0.1"} {
 		if err := validateBind(bad); err == nil {

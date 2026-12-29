@@ -31,23 +31,21 @@ fi
 case "$bind" in
   *[!0-9A-Za-z.:_-]*|"") echo "Bad CE_BIND: $bind"; exit 1 ;;
 esac
-# Refuse public/all-interface binds: login is plain HTTP, no panel TLS yet.
-# Allowed: localhost, loopback, RFC1918 private, Tailscale CGNAT
-# 100.64.0.0/10, link-local, IPv6 ::1 / ULA (fc00::/7) / fe80::/10.
+# Loopback/Tailscale binds only (check-3): login is plain HTTP, no
+# panel TLS yet, so LAN/link-local/public/all-interface/hostname
+# binds are refused. Allowed: localhost, loopback, Tailscale CGNAT
+# 100.64.0.0/10, Tailscale IPv6 fd7a:115c:a1e0::/48, ::1.
 # The panel binary enforces the same rule (validateBind in main.go).
 bind_ok=0
 case "$bind" in
-  localhost|127.*|10.*|192.168.*|169.254.*|::1|[Ff][Ee]80:*|[Ff][CcDd]*:*) bind_ok=1 ;;
-  172.*)
-    _o2=$(printf %s "$bind" | cut -d. -f2)
-    case "$_o2" in ''|*[!0-9]*) ;; *) [ "$_o2" -ge 16 ] && [ "$_o2" -le 31 ] && bind_ok=1 ;; esac ;;
+  localhost|127.*|::1|[Ff][Dd]7[Aa]:115[Cc]:[Aa]1[Ee]0:*) bind_ok=1 ;;
   100.*)
     _o2=$(printf %s "$bind" | cut -d. -f2)
     case "$_o2" in ''|*[!0-9]*) ;; *) [ "$_o2" -ge 64 ] && [ "$_o2" -le 127 ] && bind_ok=1 ;; esac ;;
 esac
 if [ "$bind_ok" != 1 ]; then
-  echo "Refusing CE_BIND=$bind: public/all-interface/hostname binds are not allowed (plain-HTTP login)."
-  echo "Use 127.0.0.1 (SSH tunnel), a private LAN IP, or a Tailscale IP (100.64.0.0/10)."
+  echo "Refusing CE_BIND=$bind: only loopback/Tailscale binds are allowed (plain-HTTP login)."
+  echo "Use 127.0.0.1 (SSH tunnel) or a Tailscale IP (100.64.0.0/10)."
   exit 1
 fi
 if [ "$install_stack" != 0 ] && [ "$install_stack" != 1 ]; then

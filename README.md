@@ -83,13 +83,13 @@ browser ──HTTP──> panel  (cepanel user, CE_BIND:12321, MemoryMax 150M)
   restored and Nginx keeps serving the old one.
 - **Panel stays unprivileged**: a panel compromise does not give root; it
   gives only the typed actions the agent exposes.
-- **Plain HTTP login — public binds refused**: `CE_BIND` defaults to
-  `127.0.0.1`. Only loopback, private LAN, Tailscale/CGNAT
-  (`100.64.0.0/10`), IPv6 ULA/link-local, or `localhost` are accepted;
-  `0.0.0.0`, `::`, public IPs and hostnames are refused by both the
-  installer and the panel binary. Reach it through an SSH tunnel or a
-  Tailscale/private IP; for public access put a TLS reverse proxy on
-  loopback. There is no built-in TLS for the panel yet.
+- **Plain HTTP login — loopback/Tailscale binds only**: `CE_BIND`
+  defaults to `127.0.0.1`. Only loopback, `localhost`, Tailscale/CGNAT
+  (`100.64.0.0/10`) or Tailscale IPv6 (`fd7a:115c:a1e0::/48`) are
+  accepted; private LAN, link-local, `0.0.0.0`, `::`, public IPs and
+  hostnames are refused. Reach it through an SSH tunnel or Tailscale;
+  for public access put a TLS reverse proxy on loopback. There is no
+  built-in TLS for the panel yet.
 - **Body/record limits**: JSON bodies are capped (16KB auth/setup/
   settings, 64KB ordinary API, 1MB file-write; oversized → 413),
   uploads stay 32MB, agent socket messages 1MB, and record creation
@@ -115,7 +115,7 @@ sudo ./install.sh
 # Panel + agent + hosting stack (Nginx, PHP-FPM, php-mysql, MariaDB, certbot):
 CE_INSTALL_STACK=1 sudo -E ./install.sh
 
-# Optional: bind a Tailscale/private IP instead of localhost:
+# Optional: bind a Tailscale IP instead of localhost:
 CE_BIND=100.x.x.x sudo -E ./install.sh
 ```
 
@@ -177,7 +177,7 @@ targets/typical use on a small site, not guarantees under load.
 
 | Variable | Default | Used by |
 | --- | --- | --- |
-| `CE_BIND` | `127.0.0.1` | panel bind address (installer + panel); loopback/private/Tailscale only, public/`0.0.0.0` refused |
+| `CE_BIND` | `127.0.0.1` | panel bind address (installer + panel); loopback/Tailscale only, LAN/public/`0.0.0.0` refused |
 | `CE_PORT` | `12321` | initial panel port; seeds stored Settings `panel_port` on first run, stored port wins on restart |
 | `CE_DATA_DIR` | `data` (`/opt/ce-panel/data` installed) | panel store |
 | `CE_ADMIN_PASSWORD` | unset | optional first-run password, 12+ chars; installer wipes it from disk after first run. Prefer first-run setup. |
@@ -205,6 +205,12 @@ for a database that was not created.
 ## API
 
 All `/api/*` routes except setup/login require the session cookie.
+Mutating `/api/*` requests may send an `Idempotency-Key` header
+(contract v0.3.1): scope is (user, method, concrete path, key),
+same body replays the first result (any `password` field omitted),
+different body is 409, entries expire after 24h (in-memory; a
+restart clears them). Username is capped at 64 and password at 256
+characters on setup/login; audit entries are sanitised and truncated.
 
 | Route | Methods | Purpose |
 | --- | --- | --- |
@@ -231,10 +237,10 @@ All `/api/*` routes except setup/login require the session cookie.
 - Email/DNS are blocked today (no mail/DNS server, all methods 501); Cloudflare DNS
   mode and light IMAP+POP3 relay mail are planned basic-phase work.
   Panel has no built-in
-  TLS — tunnel or private bind only.
+  TLS — tunnel, loopback or Tailscale bind only.
 - Password hashing is PBKDF2-HMAC-SHA256 at 600,000 iterations with login
   throttling. CSRF tokens and 2FA are still TODO before any wider than
-  private/Tailscale exposure. Single admin (`Agent`), no multi-user yet.
+  loopback/Tailscale exposure. Single admin (`Agent`), no multi-user yet.
 - JSON file store (zero dependencies, offline-friendly); SQLite migration
   is a later step if record counts grow.
 - PHP version is whatever the distro `php-fpm` package provides; one
